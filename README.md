@@ -1,3 +1,175 @@
+# Relate, with a fix for hangs after `fork()`
+
+> **This is a fork of [relatedb/relate](https://github.com/relatedb/relate).** It exists to carry one fix, reported upstream as **[relatedb/relate#1227](https://github.com/relatedb/relate/issues/1227)**. The fix is ready: one commit on branch [`fix/load-pool-after-fork`](https://github.com/harshbhx/relate/tree/fix/load-pool-after-fork), on top of Relate's `main`. Relate's own README follows [below](#relate).
+
+| | |
+| --- | --- |
+| **The bug** | A process that forks after Relate has loaded a store in parallel gets a child that hangs forever in its first `connect` |
+| **Who hits it** | Linux, and anything that forks: `os.fork()`, `multiprocessing` with the `fork` start method, `ProcessPoolExecutor` (the default on Python 3.13 and earlier) |
+| **Affects** | Relate 1.5.0 (`relate-db` on PyPI) and `main` up to `a86f0b1` |
+| **Upstream issue** | [relatedb/relate#1227](https://github.com/relatedb/relate/issues/1227), open |
+| **Fix** | [`d52db88`](https://github.com/harshbhx/relate/commit/d52db8809ff2d4d424dec7b476b2b5905571367b), one file: `relate/relate-core/src/load_pool.rs` (+57 / −4 lines, mostly the test and comments) |
+| **Checked** | A new regression test fails without the fix and passes with it; all 7 load-pool tests pass; `cargo clippy -p relate-core --all-targets -- -D warnings` is clean on Relate's pinned Rust 1.99.1 |
+| **Workaround today** | `RELATE_LOAD_THREADS=1` in the child, or the `spawn` start method ([details](#if-youre-on-150-today)) |
+
+## How I found it
+
+I was building **[STOWAWAY](https://github.com/harshbhx/stowaway)** for the **Relate by Neo4j Hackathon** (December 2026). STOWAWAY asks which invasive species is likely to reach a country next. It is a Relate graph of 79,621 first sightings of species outside their native range, `(:Taxon)-[:RECORDED_IN]->(:Region)-[:ROUTE]->(:Region)`, that ranks a watch list for each place and shows the routes behind each name.
+
+STOWAWAY also publishes *sealed forecasts*: for every place, the species it expects to be recorded there for the first time between 2024 and 2033, committed with a SHA-256 so nobody can quietly adjust them later. Building them means running the watch-list query for every place and species group. The build opened the store once in the parent to list the places, closed it, then split the places across a `ProcessPoolExecutor`. Each worker opened the store and started querying. Then every worker sat at 0% CPU and never finished. No error, no timeout, nothing in the logs.
+
+Switching the pool to the `spawn` start method made it work, which pointed at `fork()`. That was enough to finish the hackathon build ([the line is still there](https://github.com/harshbhx/stowaway/blob/main/pipeline/stowaway/forecasts.py), with a comment), but not enough to know why. So I went looking.
+
+## Finding the cause
+
+**1. Make it small.** The hang needs only a store big enough that Relate loads it on several threads. The 15-line script below hangs every time. With a tiny store (about 100 nodes) it never does, because Relate loads small stores on the calling thread.
+
+```python
+# repro.py: python repro.py  ->  "child: HUNG"
+import os, signal, relate
+
+DB = "stowaway.rl"   # any store big enough to load in parallel
+
+# The parent opens the store once. Its parallel load starts Relate's load worker threads.
+relate.connect(DB, read_only=True).execute("MATCH (n) RETURN count(n)").fetchall()
+
+pid = os.fork()
+if pid == 0:
+    signal.alarm(20)                       # turn a hang into a signal we can see
+    relate.connect(DB, read_only=True)     # never returns
+    os._exit(0)
+
+_, status = os.waitpid(pid, 0)
+print("child:", "HUNG" if os.WIFSIGNALED(status) else "ok")
+```
+
+Closing the parent's connection before forking changes nothing, just as in STOWAWAY's build. So it is not the parent's open store; it is something the parent left behind in the process.
+
+**2. Ask the stuck child where it is.** `gdb -p <child pid>` and `thread apply all bt` show one thread, waiting inside Relate's load pool:
+
+```
+#1 drop_glue::<relate_core::load_pool::native::WaitOnDrop<...>>
+#2 relate_storage::codec::parquet::load::load_batches
+#3 relate_storage::codec::parquet::load::load_nodes
+#4 relate_storage::snapshot::native::load::load_kind
+#5 relate_storage::open::load_snapshot_with_schema_guard
+#6 relate::open::open_store_scoped
+#7 relate::Database::open_with
+```
+
+There is only one thread in the child, and that is the clue.
+
+**3. Read the pool.** `relate_core::load_pool` splits a big load into jobs and runs them on long-lived worker threads named `relate-load-N`. The workers are spawned on first use and reached through a process-wide list of channel senders:
+
+```rust
+pub(super) static POOL: LoadPool = LoadPool { slots: Mutex::new(Vec::new()) };
+pub(super) struct LoadPool { pub(super) slots: Mutex<Vec<mpsc::Sender<Job>>> }
+```
+
+`fork()` copies a process's memory but only the thread that called it. So the child gets the full list of senders, and none of the threads on the other end:
+
+```mermaid
+sequenceDiagram
+    participant P as Parent (main thread)
+    participant W as relate-load-0..N (parent only)
+    participant C as Child (one thread)
+    P->>W: first parallel load spawns workers and keeps a sender to each
+    P->>C: fork(): memory copied, worker threads not
+    C->>C: connect() splits its load into jobs
+    C-->>W: sends each job down an inherited sender
+    Note over C,W: In the child, nobody receives. The send still succeeds,<br/>because the receivers exist in the copied memory.
+    C->>C: WaitOnDrop waits for the jobs to finish, forever
+```
+
+The send never fails, because each channel's receiving end is still allocated in the child's copy of memory. It is just that no thread is reading from it. So the jobs sit in queues nobody reads, and `WaitOnDrop`, which keeps the load's borrowed data alive until every job reports back, waits forever.
+
+## The fix
+
+The pool now remembers which process spawned its workers. Before it hands out a sender, it compares that with the current process:
+
+```rust
+fn sender(&self, slot: usize) -> mpsc::Sender<Job> {
+    let mut guard = lock(&self.slots);
+    let pid = std::process::id();
+    if guard.pid != pid {
+        // Forked (or first use): forget the parent's senders rather
+        // than drop them, since dropping touches channel state that
+        // the parent's threads own.
+        std::mem::forget(std::mem::take(&mut guard.senders));
+        guard.pid = pid;
+    }
+    let slots = &mut guard.senders;
+    // ...spawn a worker for any slot that has none, as before
+}
+```
+
+In the child the pid is different, so the inherited senders are thrown away and the child spawns its own workers on its first parallel load. On first use in any process the stored pid is `0`, the list is empty, and nothing changes. The parent never sees a different pid, so all it pays is one `getpid` call each time it looks up a worker.
+
+**Why forget the old senders instead of dropping them?** When the parent forked, one of its worker threads may have been in the middle of an operation on that same channel. The child's copy of the channel's internal state can then be half-updated. Dropping a sender touches that state, and that risks a second hang in exactly the place we are trying to leave. `std::mem::forget` touches nothing. The cost is a few bytes of senders that are never freed, once per forked process.
+
+### The regression test
+
+`load_pool_runs_in_a_forked_child` (in the same file, Unix only) does what STOWAWAY did, in miniature:
+
+1. runs two jobs through the pool in the test process, so the workers exist;
+2. `fork()`s;
+3. in the child, sets `alarm(10)` and runs two more jobs through the pool, then `_exit`s with 0 if it got the right answers;
+4. in the parent, `waitpid`s and asserts the child exited cleanly.
+
+Without the fix, the child hangs until the alarm kills it and the test fails with `status 14` (`SIGALRM`). The alarm matters: a broken pool fails the test in 10 seconds instead of hanging Relate's test run.
+
+### Verify it yourself
+
+```bash
+git clone --branch fix/load-pool-after-fork https://github.com/harshbhx/relate
+cd relate
+cargo test -p relate-core --lib load_pool        # 7 passed
+cargo clippy -p relate-core --all-targets -- -D warnings
+```
+
+### What it does not change
+
+- **Only native builds.** The WASM build never starts load threads, so it was never affected.
+- **No API, file format or setting changes.** `RELATE_LOAD_THREADS` and `load_threads` behave as before.
+- **Forking is still forking.** If a thread in the parent holds the pool's mutex at the very moment of `fork()`, the child inherits it locked. Every multi-threaded program has that risk, and it is far narrower than this bug: the mutex is held only for a moment while a sender is looked up, while before this fix *every* forked child that loaded in parallel hung.
+
+## If you're on 1.5.0 today
+
+Until a release carries a fix, either of these avoids the hang:
+
+```python
+# 1. Load on the calling thread in the child. run_load_tasks then never touches the pool.
+import os
+os.environ["RELATE_LOAD_THREADS"] = "1"    # set in the child, before it connects
+
+# 2. Don't fork: start workers fresh.
+import multiprocessing
+from concurrent.futures import ProcessPoolExecutor
+pool = ProcessPoolExecutor(mp_context=multiprocessing.get_context("spawn"))
+```
+
+On Python 3.14 and later, `multiprocessing` on Linux defaults to `forkserver` instead of `fork`, so only code that asks for `fork` (or calls `os.fork()`) still hits it.
+
+## Why there is no pull request
+
+Relate takes changes from outside contributors as GitHub issues, not pull requests ([CONTRIBUTING.md](CONTRIBUTING.md)): a fix goes in the issue as a diff or a link to a fork branch, and a maintainer brings it in. So [#1227](https://github.com/relatedb/relate/issues/1227) carries the cause, the repro, the stack, the workaround and the full diff, and this fork holds the same change as a branch that builds and tests on its own.
+
+## Timeline
+
+During the hackathon build; filed on 3 December 2026.
+
+1. STOWAWAY's sealed-forecast build hangs in its `ProcessPoolExecutor` workers. Switching to `spawn` unblocks the build.
+2. The hang is reduced to the 15-line script above.
+3. `gdb` on the stuck child points to `WaitOnDrop` in Relate's load pool; reading `load_pool.rs` explains why.
+4. The pid check and the fork test are written against Relate's source; the test fails without the fix and passes with it.
+5. The fix is rebased onto Relate's latest `main`, linted on the pinned toolchain, pushed to this fork, and filed as [#1227](https://github.com/relatedb/relate/issues/1227).
+
+I found and fixed this with an AI coding assistant, and checked the reproduction, the stack and the diff myself.
+
+<sub>Fork maintained by [Harsh Bhanushali](https://github.com/harshbhx). Relate is © its authors and licensed under Apache-2.0, like this fork. Everything below this line is Relate's own README, unchanged.</sub>
+
+---
+
 # Relate
 
 **A graph database in a single binary — query it in Cypher, embed it anywhere, deploy nothing.**
