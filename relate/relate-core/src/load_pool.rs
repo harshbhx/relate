@@ -204,7 +204,10 @@ mod native {
     }
 
     pub(super) static POOL: LoadPool = LoadPool {
-        slots: Mutex::new(Vec::new()),
+        slots: Mutex::new(Slots {
+            pid: 0,
+            senders: Vec::new(),
+        }),
     };
 
     pub(super) fn on_worker() -> bool {
@@ -213,7 +216,18 @@ mod native {
 
     /// Persistent worker threads, one per slot, spawned on first use.
     pub(super) struct LoadPool {
-        pub(super) slots: Mutex<Vec<mpsc::Sender<Job>>>,
+        pub(super) slots: Mutex<Slots>,
+    }
+
+    /// The senders to this process's load workers, and the process that
+    /// spawned them. A child created by `fork()` inherits the senders but not
+    /// the threads behind them: a job sent there is never run, and the open
+    /// that sent it waits forever. So a pid that is not ours means the
+    /// senders belong to a parent and are forgotten (without touching the
+    /// parent's channels) before any slot is used.
+    pub(super) struct Slots {
+        pub(super) pid: u32,
+        pub(super) senders: Vec<mpsc::Sender<Job>>,
     }
 
     /// The results of one `run`, and how many of its jobs are unfinished.
@@ -257,7 +271,16 @@ mod native {
 
     impl LoadPool {
         fn sender(&self, slot: usize) -> mpsc::Sender<Job> {
-            let mut slots = lock(&self.slots);
+            let mut guard = lock(&self.slots);
+            let pid = std::process::id();
+            if guard.pid != pid {
+                // Forked (or first use): forget the parent's senders rather
+                // than drop them, since dropping touches channel state that
+                // the parent's threads own.
+                std::mem::forget(std::mem::take(&mut guard.senders));
+                guard.pid = pid;
+            }
+            let slots = &mut guard.senders;
             while slots.len() <= slot {
                 let (tx, rx) = mpsc::channel::<Job>();
                 thread::Builder::new()
@@ -398,7 +421,37 @@ mod tests {
         assert!(seen
             .iter()
             .all(|(_, name)| name == "relate-load-0" || name == "relate-load-1"));
-        assert!(lock(&native::POOL.slots).len() <= 2);
+        assert!(lock(&native::POOL.slots).senders.len() <= 2);
+    }
+
+    /// A child made by `fork()` inherits the pool's senders but not its
+    /// threads. Before the pid check, the child's first parallel load sent its
+    /// jobs to workers that only exist in the parent and waited forever.
+    #[cfg(unix)]
+    #[test]
+    fn load_pool_runs_in_a_forked_child() {
+        let tracker = Arc::default();
+        // Spawn the parent's workers.
+        let parent = scope_with(2, &tracker, || run_load_tasks(vec![|| 1_u8, || 2]));
+        assert_eq!(parent, [1, 2]);
+
+        // SAFETY: the child only runs the load pool and then `_exit`s.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            // Without the fix this never returns; the alarm turns a hang into
+            // a failed test instead of a stuck test run.
+            unsafe { libc::alarm(10) };
+            let tracker = Arc::default();
+            let child = scope_with(2, &tracker, || run_load_tasks(vec![|| 3_u8, || 4]));
+            unsafe { libc::_exit(if child == [3, 4] { 0 } else { 1 }) };
+        }
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "the forked child's load did not finish (status {status})"
+        );
     }
 
     #[test]
