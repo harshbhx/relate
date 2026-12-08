@@ -16,6 +16,7 @@ use relate_planner::{
 
 use crate::graph::{key_heavy_count, key_value_admitted, Graph};
 use crate::overlay::ExecGraph;
+use crate::pattern_walk::Seek;
 use crate::row::Row;
 
 /// A start's walked row estimate with the trust of the figure it was
@@ -93,6 +94,32 @@ impl<'a> GraphStats<'a> {
             crate::eval::eval_bound(expr, exec_graph, row, self.params)
         })?;
         (!value.is_null()).then_some(value)
+    }
+
+    /// The POINT-index seek one `WHERE` conjunct expresses on `var` over
+    /// `label`: the indexed property and the number of nodes the seek
+    /// answers (`point.distance(var.p, origin) < r`, `point.withinBBox`).
+    /// The recognition and the count are the executor's own — the same
+    /// `leaf_seek` recognizer and the same index read the funnel serves
+    /// the clause with — so the plan narrates exactly the seek the funnel
+    /// takes. `None` when the conjunct is not a spatial seek, the origin or
+    /// bound does not evaluate without a row, or no POINT index serves the
+    /// `(label, property)` pair: the caller keeps the scan narration.
+    pub fn spatial_rows(
+        &self,
+        var: &SmallName,
+        label: &str,
+        conjunct: &Expr,
+    ) -> Option<(String, u64)> {
+        let view = ExecGraph::read(self.graph);
+        let row = Row::default();
+        let Some(Seek::Spatial(key, seek)) =
+            crate::pattern_walk::leaf_seek(var, conjunct, &view, &row, self.params)
+        else {
+            return None;
+        };
+        let ids = view.lookup_spatial(&[label.to_string()], &key, &seek)?;
+        Some((key, ids.len() as u64))
     }
 
     /// One element's compound start estimate (LABS-351): the planner's

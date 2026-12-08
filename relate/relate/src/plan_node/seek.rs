@@ -31,6 +31,12 @@ const NODE_INDEX_SEEK: &str = "NodeIndexSeek";
 /// vocabulary for a seek over an indexed range.
 const NODE_INDEX_SEEK_BY_RANGE: &str = "NodeIndexSeekByRange";
 
+/// The POINT-index start's operator name: the seek over a spatial region
+/// (`point.distance` / `point.withinBBox`), named like its RANGE siblings
+/// so a plan shows the index that drives the start instead of the label
+/// scan the funnel never runs.
+pub(super) const NODE_INDEX_SEEK_BY_SPATIAL: &str = "NodeIndexSeekBySpatial";
+
 /// The per-row keyed lookup's operator name (LABS-1083): the funnel keys
 /// the start element's equality predicate into the label's RANGE index
 /// one bound row at a time — a seek, not the `NodeByLabelScan` the fused
@@ -51,7 +57,8 @@ pub(super) const NODE_BY_LABEL_SEEK: &str = "NodeByLabelSeek";
 pub(super) struct IndexSeek {
     /// [`NODE_INDEX_SEEK`] (the anchored-equality point read),
     /// [`NODE_INDEX_SEEK_BY_RANGE`] (the v1 comparison window), or
-    /// [`NODE_BY_LABEL_SEEK`] (the per-row keyed lookup).
+    /// [`NODE_BY_LABEL_SEEK`] (the per-row keyed lookup), or
+    /// [`NODE_INDEX_SEEK_BY_SPATIAL`] (the POINT-index region).
     pub(super) operator: &'static str,
     /// The `RANGE INDEX …` details line that leads the subject.
     pub(super) line: String,
@@ -94,8 +101,60 @@ pub(super) fn index_seek(
     // evaluate (they bind inside this clause's walk) — threaded to the
     // keyed path's bound filter below, the one enumeration helper.
     let pattern_vars = super::subject::clause_node_variables(patterns);
+    // The funnel ranks a spatial seek below every RANGE seek (its
+    // `Seek::rank`), so the POINT start narrates only when no RANGE seek
+    // (counted or keyed) claims the element.
     counted_seek(node, where_clause, stats)
         .or_else(|| keyed_label_seek(node, &pattern_vars, where_clause, stats))
+        .or_else(|| spatial_seek(node, where_clause, stats))
+}
+
+impl IndexSeek {
+    /// The estimate the seek itself answers, for the starts the planner's
+    /// ladder cannot price: the POINT-index region's count comes from the
+    /// index read (`PlanStats::spatial_rows`), not from the ladder, which
+    /// prices the element as the whole label. A measured count, so the
+    /// eager-buffer and estimation-miss notices read the seek's rows and
+    /// not the label's. `None` for every other seek: the ladder's own
+    /// pick already prices those.
+    pub(super) fn own_estimate(&self) -> Option<super::estimate::PlanEstimate> {
+        if self.operator != NODE_INDEX_SEEK_BY_SPATIAL {
+            return None;
+        }
+        self.rows.map(super::estimate::PlanEstimate::measured)
+    }
+}
+
+/// The POINT-index start: a single static label whose `WHERE` carries a
+/// `point.distance(n.p, origin)` comparison or a `point.withinBBox(n.p,
+/// lo, hi)` conjunct that the store's POINT index on `(label, p)` serves.
+/// The recognition and the row count are the executor's
+/// (`PlanStats::spatial_rows`): a conjunct that is no spatial seek, an
+/// origin that needs a row, or a pair without a POINT index declines, and
+/// the fused narration stands. The first servable conjunct in `WHERE`
+/// order wins, the funnel's tie-break between equal-rank seeks.
+fn spatial_seek(
+    node: &NodePattern,
+    where_clause: Option<&Expr>,
+    stats: &dyn PlanStats,
+) -> Option<IndexSeek> {
+    let label = single_static_label(node)?;
+    let var = node.variable.as_ref()?;
+    let label_text = label.to_string();
+    where_conjuncts_of(where_clause)
+        .into_iter()
+        .filter(|conjunct| matches!(conjunct, Expr::Binary { .. } | Expr::Function { .. }))
+        .find_map(|conjunct| {
+            let (property, rows) = stats.spatial_rows(var, &label_text, conjunct)?;
+            Some(IndexSeek {
+                operator: NODE_INDEX_SEEK_BY_SPATIAL,
+                line: format!(
+                    "POINT INDEX {var}:{label_text}({property}) WHERE {}",
+                    relate_planner::expr_text(conjunct)
+                ),
+                rows: Some(rows),
+            })
+        })
 }
 
 /// The counted start (ADR-0486): a single static label whose pick the
@@ -710,5 +769,108 @@ mod tests {
             has_op(plan, "NodeIndexSeekByRange"),
             "row-derived UNWIND range must narrate NodeIndexSeekByRange, got: {plan:#?}"
         );
+    }
+
+    /// `point.distance(n.<prop>, point({...})) < bound` as the planner IR
+    /// reads it — the shape the funnel's spatial recognizer serves.
+    fn distance_within(var: &str, prop: &str, metres: i64) -> Expr {
+        let origin = Expr::Function {
+            name: SmallName::from_name("point"),
+            distinct: false,
+            args: vec![Expr::Map(vec![
+                ("latitude".to_string(), Expr::Float(40.7128)),
+                ("longitude".to_string(), Expr::Float(-74.006)),
+            ])],
+        };
+        Expr::Binary {
+            op: BinaryOp::Lt,
+            left: Box::new(Expr::Function {
+                name: SmallName::from_name("point.distance"),
+                distinct: false,
+                args: vec![row_bound(var, prop), origin],
+            }),
+            right: Box::new(Expr::Int(metres)),
+        }
+    }
+
+    /// A POINT-indexed start narrates the spatial seek (the plain label
+    /// scan the funnel never runs is gone): the operator, the details
+    /// line naming the index and the predicate, the seek's own count —
+    /// and that count, not the label's, is the start's estimate.
+    #[test]
+    fn the_point_index_start_narrates_node_index_seek_by_spatial() {
+        let stats = seeking(&[("City", 300_000)], &[], &[], BTreeMap::new())
+            .spatial(&[("City", "loc", 28)]);
+        let patterns = [compact(vec![node(Some("c"), &["City"])], Vec::new())];
+        let near = distance_within("c", "loc", 100_000);
+        let seek = index_seek(&patterns, Some(&near), &stats).expect("the POINT index seeks");
+        assert_eq!(seek.operator, "NodeIndexSeekBySpatial");
+        assert!(
+            seek.line
+                .starts_with("POINT INDEX c:City(loc) WHERE point.distance(c.loc, "),
+            "{}",
+            seek.line
+        );
+        assert_eq!(seek.rows, Some(28));
+        let estimate = seek.own_estimate().expect("the region prices itself");
+        assert_eq!(estimate.rows, 28);
+        // The ladder alone would price the whole label: the gap the
+        // seek's own estimate closes.
+        let ladder = super::super::estimate::match_estimate(&patterns, Some(&near), &stats)
+            .expect("the label count prices the scan");
+        assert!(
+            ladder.rows > estimate.rows,
+            "the ladder prices the label: {ladder:?}"
+        );
+    }
+
+    /// The spatial narration declines exactly where the funnel does: no
+    /// POINT index on the pair, an anonymous start (no variable to name
+    /// in the predicate), and a conjunct that is no spatial seek keep the
+    /// fused scan narration and the ladder's estimate.
+    #[test]
+    fn the_point_index_start_declines_without_a_served_pair() {
+        let patterns = [compact(vec![node(Some("c"), &["City"])], Vec::new())];
+        let near = distance_within("c", "loc", 100_000);
+        // No POINT index.
+        let unindexed = seeking(&[("City", 300_000)], &[], &[], BTreeMap::new());
+        assert!(index_seek(&patterns, Some(&near), &unindexed).is_none());
+        // A POINT index on another property.
+        let other = seeking(&[("City", 300_000)], &[], &[], BTreeMap::new())
+            .spatial(&[("City", "centre", 5)]);
+        assert!(index_seek(&patterns, Some(&near), &other).is_none());
+        // An anonymous start names no variable.
+        let stats = seeking(&[("City", 300_000)], &[], &[], BTreeMap::new())
+            .spatial(&[("City", "loc", 28)]);
+        let anonymous = [compact(vec![node(None, &["City"])], Vec::new())];
+        assert!(index_seek(&anonymous, Some(&near), &stats).is_none());
+        // A plain comparison is no spatial seek.
+        let plain = comparison("c", "loc", BinaryOp::Gt, Expr::Int(5));
+        assert!(index_seek(&patterns, Some(&plain), &stats).is_none());
+        // No WHERE at all: the plain label scan.
+        assert!(index_seek(&patterns, None, &stats).is_none());
+    }
+
+    /// A RANGE seek outranks the spatial one, as it does in the funnel's
+    /// `Seek::rank`: with both servable the element narrates the range
+    /// window, and the spatial seek keeps its own estimate out of it.
+    #[test]
+    fn a_range_seek_outranks_the_point_index_start() {
+        let stats = seeking(
+            &[("City", 300_000)],
+            &[],
+            &[("City", "pop", 40)],
+            BTreeMap::new(),
+        )
+        .spatial(&[("City", "loc", 28)]);
+        let patterns = [compact(vec![node(Some("c"), &["City"])], Vec::new())];
+        let both = Expr::Binary {
+            op: BinaryOp::And,
+            left: Box::new(distance_within("c", "loc", 100_000)),
+            right: Box::new(comparison("c", "pop", BinaryOp::Gt, Expr::Int(1_000_000))),
+        };
+        let seek = index_seek(&patterns, Some(&both), &stats).expect("a seek serves the start");
+        assert_eq!(seek.operator, "NodeIndexSeekByRange");
+        assert!(seek.own_estimate().is_none(), "the ladder prices a range");
     }
 }

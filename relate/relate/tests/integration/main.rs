@@ -80,6 +80,7 @@ mod duration_overflow_texts;
 mod dynamic_operand_validation;
 mod equality_postings_serve_labs1731;
 mod existence_constraint_commit_deferred;
+mod explain_point_seek;
 mod explain_profile;
 mod float16_coordinate_types_gate;
 mod foreach_create_shadow;

@@ -729,7 +729,9 @@ de-chunk the frames first, and inflate when gzip was negotiated.
   The operator vocabulary is the engine's one set of names under that
   suffix, including the index-seek starts (ADR-0486): `NodeIndexSeek` for
   an anchored-equality point read on a range-indexed `(label, property)`
-  pair, `NodeIndexSeekByRange` for a comparison window, the `Details`
+  pair, `NodeIndexSeekByRange` for a comparison window, `NodeIndexSeekBySpatial` for a POINT-index region (`point.distance` or
+  `point.withinBBox`; the details read `POINT INDEX <var>:<Label>(<prop>) WHERE
+  <predicate>`, the estimate the region's own count), the `Details`
   string reading `RANGE INDEX <var>:<Label>(<prop>) WHERE <prop> <op>
   <bound>` and `EstimatedRows` carrying the seek's own count — the same
   names and details every plan surface renders.

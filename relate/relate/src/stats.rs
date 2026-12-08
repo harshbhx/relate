@@ -50,6 +50,20 @@ pub(crate) trait PlanStats: PatternStats {
             .any(|pair| pair.label == label && pair.property == property)
     }
 
+    /// The POINT-index seek one `WHERE` conjunct expresses on `var` over
+    /// `label`: the indexed property and the rows the seek answers —
+    /// `None` when the conjunct is no spatial seek or no POINT index
+    /// serves the pair, so the narration keeps the scan. Defaulted to
+    /// `None` so test fakes without a POINT index answer it for free.
+    fn spatial_rows(
+        &self,
+        _var: &SmallName,
+        _label: &str,
+        _conjunct: &Expr,
+    ) -> Option<(String, u64)> {
+        None
+    }
+
     /// The store's active pattern-engine rung (LABS-1117), stamped on
     /// every `MATCH` plan node so EXPLAIN carries the one static fact
     /// about which rung governs the clause's gates. The live graph
@@ -137,6 +151,12 @@ impl PlanStats for GraphPatternStats<'_> {
             .into_iter()
             .map(|(label, property)| RangeIndexedProperty { label, property })
             .collect()
+    }
+
+    /// The POINT-index seek rides the executor's own recognizer and index
+    /// read, so the plan narrates the seek the funnel takes.
+    fn spatial_rows(&self, var: &SmallName, label: &str, conjunct: &Expr) -> Option<(String, u64)> {
+        relate_executor::GraphStats::new(self.graph, self.params).spatial_rows(var, label, conjunct)
     }
 
     /// The store's static pattern-engine rung (LABS-1117): the

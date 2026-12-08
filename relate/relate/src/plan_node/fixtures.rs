@@ -104,6 +104,9 @@ pub(super) struct Seeking {
     equalities: Vec<(&'static str, &'static str, u64)>,
     ranges: Vec<(&'static str, &'static str, u64)>,
     indexed: Vec<(&'static str, &'static str)>,
+    /// The POINT-indexed (label, property) pairs and the rows a spatial
+    /// seek on each answers.
+    spatial: Vec<(&'static str, &'static str, u64)>,
     property_indexed: bool,
     params: BTreeMap<String, crate::Value>,
 }
@@ -120,6 +123,7 @@ pub(super) fn seeking(
         equalities: equalities.to_vec(),
         ranges: ranges.to_vec(),
         indexed: Vec::new(),
+        spatial: Vec::new(),
         property_indexed: false,
         params,
     }
@@ -130,6 +134,14 @@ impl Seeking {
     /// narration reads (LABS-1083) — the store's typed index facts.
     pub(super) fn indexed(mut self, pairs: &[(&'static str, &'static str)]) -> Self {
         self.indexed = pairs.to_vec();
+        self
+    }
+
+    /// The POINT-indexed pairs a spatial seek is served on, with the
+    /// rows the seek answers — the stub's stand-in for the executor's
+    /// index read.
+    pub(super) fn spatial(mut self, pairs: &[(&'static str, &'static str, u64)]) -> Self {
+        self.spatial = pairs.to_vec();
         self
     }
 
@@ -153,6 +165,24 @@ impl PlanStats for Seeking {
                 property: (*property).to_string(),
             })
             .collect()
+    }
+    /// The recognition the executor owns, reduced to the spelling: a
+    /// `point.distance` / `point.withinBBox` conjunct over the pair's
+    /// property, served only where the pair is POINT-indexed.
+    fn spatial_rows(
+        &self,
+        _var: &SmallName,
+        label: &str,
+        conjunct: &Expr,
+    ) -> Option<(String, u64)> {
+        let text = relate_planner::expr_text(conjunct).to_ascii_lowercase();
+        if !(text.contains("point.distance(") || text.contains("point.withinbbox(")) {
+            return None;
+        }
+        self.spatial
+            .iter()
+            .find(|(l, p, _)| *l == label && text.contains(&format!(".{p}")))
+            .map(|(_, p, rows)| ((*p).to_string(), *rows))
     }
 }
 

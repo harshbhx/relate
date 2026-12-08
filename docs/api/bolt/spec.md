@@ -199,7 +199,9 @@ one set of names (`ProduceResults`, `Expand`, `NodeByLabelScan`,
 `AllNodesScan`, …) carried bare — `operatorType` adds no suffix here —
 including the index-seek starts (ADR-0486): `NodeIndexSeek` for an
 anchored-equality point read on a range-indexed `(label, property)` pair,
-`NodeIndexSeekByRange` for a comparison window, and `NodeByLabelSeek`
+`NodeIndexSeekByRange` for a comparison window, `NodeIndexSeekBySpatial` for a POINT-index region (`point.distance` or
+`point.withinBBox`; the details read `POINT INDEX <var>:<Label>(<prop>) WHERE
+<predicate>`, the estimate the region's own count), and `NodeByLabelSeek`
 for a per-row keyed lookup (LABS-1083: an equality predicate whose bound
 is a row expression, or a label disjunction's per-arm union — the
 `Details` string reading `RANGE INDEX <var>:<Label>(<prop>)`, one target

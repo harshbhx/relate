@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `EXPLAIN` / `PROFILE` of a `point.distance` or `point.withinBBox` start served
+  by a `POINT INDEX` now narrate `NodeIndexSeekBySpatial` (details
+  `POINT INDEX <var>:<Label>(<prop>) WHERE <predicate>`) priced at the seek's own
+  row count, instead of a `NodeByLabelScan` priced at the whole label. The
+  eager-aggregation and estimation-miss notices that estimate caused no longer
+  fire for such a statement. A RANGE seek still outranks it, as in execution.
+
 ## [1.6.0] — 2026-12-07
 
 ### Added

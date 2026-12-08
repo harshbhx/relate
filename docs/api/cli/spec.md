@@ -1947,7 +1947,9 @@ An index-backed start narrates the seek instead (ADR-0486):
 `(label, property)` pair, `NodeIndexSeekByRange` for a `<`/`<=`/`>`/`>=`
 comparison window, the details reading
 `RANGE INDEX <var>:<Label>(<prop>) WHERE <prop> <op> <bound>` (the bound
-as spelled — `$param` or the literal's text), a multi-element pattern's
+as spelled — `$param` or the literal's text), `NodeIndexSeekBySpatial` for a
+POINT-index region (`point.distance` or `point.withinBBox`; the details read
+`POINT INDEX <var>:<Label>(<prop>) WHERE <predicate>`), a multi-element pattern's
 text after the seek line (the hops the fused operator still walks); the
 `Estimated Rows` column carries the seek's own count (the hit count for
 the point read, the posting-length window for the range), and a start no

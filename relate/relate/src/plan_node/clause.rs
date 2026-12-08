@@ -145,7 +145,14 @@ pub(super) fn clause_node(
             }
             ClauseNode {
                 fused,
-                estimate: super::estimate::match_estimate(patterns, where_clause.as_ref(), stats),
+                // A POINT-index start prices itself (the ladder only knows the
+                // label's size); every other seek keeps the ladder's pick.
+                estimate: seek
+                    .as_ref()
+                    .and_then(super::seek::IndexSeek::own_estimate)
+                    .or_else(|| {
+                        super::estimate::match_estimate(patterns, where_clause.as_ref(), stats)
+                    }),
                 warnings: super::warning::match_warnings(
                     patterns,
                     where_clause.as_ref(),
