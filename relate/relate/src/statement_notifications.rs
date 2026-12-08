@@ -162,6 +162,7 @@ pub(crate) fn statement_notifications(
             part,
             &mut |clause, nested| group.push((clause, nested)),
             &mut |expr, role| exprs.push((expr, role)),
+            &mut |_| {},
         );
         staged.push((part, group));
     });
@@ -363,11 +364,12 @@ impl Facts {
                 scope,
                 optional,
                 query,
+                origin,
                 ..
             } => {
                 shape::observe_call_subquery(&mut self.shape(), scope);
                 if *optional {
-                    redundant_optional::observe_subquery(&mut self.notifications, query);
+                    redundant_optional::observe_subquery(&mut self.notifications, query, origin);
                 }
             }
             _ => {}

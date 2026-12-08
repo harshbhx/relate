@@ -18,6 +18,8 @@
 //! The name-collection folds live in [`vars`](self::vars); this module
 //! keeps the `Expr` traversal core and the scope model.
 
+use std::ops::ControlFlow;
+
 use relate_names::SmallName;
 
 use crate::{Expr, LabelExpr, MapProjectionItem};
@@ -33,9 +35,8 @@ pub use qpp::{
     qpp_predicate_split, qpp_predicates, QppPredicateSplit,
 };
 pub use vars::{
-    all_vars_satisfy, correlated_reads, exists_outer_vars, expr_row_vars, expr_vars,
-    label_expr_vars, map_projection_shorthand_names, path_pattern_vars, references_any,
-    single_var_of,
+    all_vars_satisfy, expr_row_vars, expr_vars, label_expr_vars, map_projection_shorthand_names,
+    path_pattern_mentions, path_pattern_vars, references_any, single_var_of, single_var_of_besides,
 };
 
 impl Expr {
@@ -66,6 +67,7 @@ impl Expr {
             | Expr::Variable(_)
             | Expr::Star
             | Expr::CountStar
+            | Expr::CaseOperand
             | Expr::DistanceMetric(_) => {}
             Expr::Property { expr, .. }
             | Expr::Unary { expr, .. }
@@ -116,9 +118,13 @@ impl Expr {
                 visit(right.as_ref());
             }
             Expr::Case {
+                operand,
                 when_then,
                 else_expr,
             } => {
+                if let Some(operand) = operand {
+                    visit(operand);
+                }
                 for (when, then) in when_then {
                     visit(when);
                     visit(then);
@@ -248,6 +254,7 @@ impl Expr {
             | Expr::Variable(_)
             | Expr::Star
             | Expr::CountStar
+            | Expr::CaseOperand
             | Expr::DistanceMetric(_) => self.clone(),
             Expr::Property { expr, key, key_id } => Expr::Property {
                 key_id: *key_id,
@@ -296,9 +303,11 @@ impl Expr {
                 args: map_expr_children(args, f)?,
             },
             Expr::Case {
+                operand,
                 when_then,
                 else_expr,
             } => Expr::Case {
+                operand: map_opt_child(operand.as_deref(), f)?,
                 when_then: when_then
                     .iter()
                     .map(|(when, then)| Ok((f(when)?, f(then)?)))
@@ -508,22 +517,32 @@ impl Expr {
         hit
     }
 
-    /// Whether `self` contains `needle` as itself or as a subexpression —
-    /// an equality test over the crate's one deep pre-order descent
-    /// (`walk_query`'s `walk_expr`), which reaches the pattern- and
-    /// subquery-bearing variants [`each_child`](Expr::each_child) skips
-    /// because they carry their own structure (`COUNT { RETURN a.p + 1 }`
-    /// holds the read of `a`). No private second descent: the reach and
-    /// its scope model live in the walker every deep reader rides.
+    /// Whether `pred` holds for this expression or any descendant in
+    /// the crate's one deep pre-order descent (`walk_query`'s
+    /// `walk_expr`), which reaches the pattern- and subquery-bearing
+    /// variants [`each_child`](Expr::each_child) skips because they
+    /// carry their own structure (`COUNT { RETURN a.p + 1 }` holds the
+    /// read of `a`). [`any`](Expr::any)'s deep twin, short-circuit and
+    /// all — the descent's [`ControlFlow`] seam stops the whole walk at
+    /// the first expression that answers — and the predicate form every
+    /// deep reader rides ([`contains_deep`](Expr::contains_deep) is its
+    /// equality specialization), so a probe over the descent never
+    /// re-spells its scaffolding. Crate-internal: the public shape is
+    /// its consumer (`contains_deep`).
+    pub(crate) fn any_deep(&self, pred: &mut impl FnMut(&Expr) -> bool) -> bool {
+        // The clause-walker adapter lives with its siblings in
+        // `walk_query` (the module that already imports this one);
+        // this module keeps the probe's published shape only.
+        crate::walk_query::expr_any_deep(self, pred)
+    }
+
+    /// Whether `self` contains `needle` as itself or as a subexpression
+    /// — [`any_deep`](Expr::any_deep)'s equality specialization, over
+    /// the same deep descent and its scope model. No private second
+    /// descent: the reach and its scope model live in the walker every
+    /// deep reader rides.
     pub fn contains_deep(&self, needle: &Expr) -> bool {
-        let mut hit = false;
-        crate::walk_query::walk_expr(
-            self,
-            crate::walk_query::ExprRole::Read,
-            &mut |_, _| {},
-            &mut |expr, _| hit |= expr == needle,
-        );
-        hit
+        self.any_deep(&mut |expr| expr == needle)
     }
 }
 
@@ -624,6 +643,22 @@ pub fn root_variable(expr: &Expr) -> Option<&SmallName> {
 /// added to [`Expr::binds_identifiers`] without an arm here would otherwise
 /// have its per-element bodies walked as per-row reads.
 pub fn walk_scope_children<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a Expr, ChildScope)) {
+    let _: ControlFlow<()> = try_walk_scope_children(expr, &mut |child, scope| {
+        f(child, scope);
+        ControlFlow::Continue(())
+    });
+}
+
+/// [`walk_scope_children`]'s stoppable form: the first child whose visitor
+/// breaks ends the walk and its break value is returned — the one
+/// enumeration of the scope model, so a fold that must stop early (a
+/// read-set predicate) never hand-rolls a flow accumulator around the
+/// unconditional walk. [`walk_scope_children`] is this with a visitor that
+/// always continues.
+pub(crate) fn try_walk_scope_children<'a, B>(
+    expr: &'a Expr,
+    f: &mut impl FnMut(&'a Expr, ChildScope) -> ControlFlow<B>,
+) -> ControlFlow<B> {
     match expr {
         Expr::ListComp {
             ident,
@@ -631,12 +666,12 @@ pub fn walk_scope_children<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a Expr, Chil
             predicate,
             projection,
         } => {
-            f(list, ChildScope::Enclosing);
+            f(list, ChildScope::Enclosing)?;
             let bound = vec![ident.clone()];
             if let Some(predicate) = predicate {
-                f(predicate, ChildScope::Element(bound.clone()));
+                f(predicate, ChildScope::Element(bound.clone()))?;
             }
-            f(projection, ChildScope::Element(bound));
+            f(projection, ChildScope::Element(bound))?;
         }
         Expr::MapComp {
             key_ident,
@@ -646,17 +681,17 @@ pub fn walk_scope_children<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a Expr, Chil
             key_expr,
             value_expr,
         } => {
-            f(source, ChildScope::Enclosing);
+            f(source, ChildScope::Enclosing)?;
             let mut bound = Vec::new();
             if let Some(key_ident) = key_ident {
                 bound.push(key_ident.clone());
             }
             bound.push(value_ident.clone());
             if let Some(predicate) = predicate {
-                f(predicate, ChildScope::Element(bound.clone()));
+                f(predicate, ChildScope::Element(bound.clone()))?;
             }
-            f(key_expr, ChildScope::Element(bound.clone()));
-            f(value_expr, ChildScope::Element(bound));
+            f(key_expr, ChildScope::Element(bound.clone()))?;
+            f(value_expr, ChildScope::Element(bound))?;
         }
         Expr::Quantifier {
             ident,
@@ -664,8 +699,8 @@ pub fn walk_scope_children<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a Expr, Chil
             predicate,
             ..
         } => {
-            f(list, ChildScope::Enclosing);
-            f(predicate, ChildScope::Element(vec![ident.clone()]));
+            f(list, ChildScope::Enclosing)?;
+            f(predicate, ChildScope::Element(vec![ident.clone()]))?;
         }
         Expr::Reduce {
             accumulator,
@@ -674,12 +709,12 @@ pub fn walk_scope_children<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a Expr, Chil
             list,
             expression,
         } => {
-            f(initial, ChildScope::Enclosing);
-            f(list, ChildScope::Enclosing);
+            f(initial, ChildScope::Enclosing)?;
+            f(list, ChildScope::Enclosing)?;
             f(
                 expression,
                 ChildScope::Element(vec![accumulator.clone(), ident.clone()]),
-            );
+            )?;
         }
         Expr::AllReduce {
             accumulator,
@@ -689,20 +724,28 @@ pub fn walk_scope_children<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a Expr, Chil
             expression,
             predicate,
         } => {
-            f(initial, ChildScope::Enclosing);
-            f(list, ChildScope::Enclosing);
+            f(initial, ChildScope::Enclosing)?;
+            f(list, ChildScope::Enclosing)?;
             let bound = vec![accumulator.clone(), ident.clone()];
-            f(expression, ChildScope::Element(bound.clone()));
-            f(predicate, ChildScope::Element(bound));
+            f(expression, ChildScope::Element(bound.clone()))?;
+            f(predicate, ChildScope::Element(bound))?;
         }
         other => {
             debug_assert!(
                 !other.binds_identifiers(),
                 "identifier-binding variant missing a walk_scope_children arm: {other:?}"
             );
-            other.each_child(&mut |child| f(child, ChildScope::Enclosing));
+            if let Err(stop) =
+                other.try_each_child(&mut |child| match f(child, ChildScope::Enclosing) {
+                    ControlFlow::Continue(()) => Ok(()),
+                    ControlFlow::Break(stop) => Err(stop),
+                })
+            {
+                return ControlFlow::Break(stop);
+            }
         }
     }
+    ControlFlow::Continue(())
 }
 
 /// Rebuild `expr` with every direct child mapped through `f`, handing `f` each

@@ -210,6 +210,26 @@ relate_status relate_disconnect(relate_connection conn);
  */
 relate_status relate_query_params(relate_connection conn, const char *cypher, const relate_params params, relate_query_result *out, char **error_json);
 
+/*
+ * Classify a statement without executing it (ADR-0773): the plan-derived
+ * query type (relate_result_query_type), the structured plan tree
+ * (relate_result_plan_json) and the plan-time notifications
+ * (relate_result_notifications) of the statement AS SENT — the EXPLAIN
+ * run's result shape with no EXPLAIN keyword wrapped around the caller's
+ * text, so a syntax error echoes the caller's own statement with the
+ * caret at the caller's own column, byte-identical to what
+ * relate_query_params reports for it. params binds like
+ * relate_query_params's (NULL for none), so the plan is exactly the
+ * run's. Nothing executes under any preamble: classifying
+ * "PROFILE CREATE (n)" answers query type "w" and leaves the graph
+ * untouched.
+ *
+ * The result and error channels are relate_query_params's exactly: a
+ * statement failure rides the result (RELATE_OK with an error result);
+ * RELATE_ERROR is connection-level only, with *out NULL.
+ */
+relate_status relate_classify_params(relate_connection conn, const char *cypher, const relate_params params, relate_query_result *out, char **error_json);
+
 relate_status relate_conn_begin(relate_connection conn, char **error_json);
 relate_status relate_conn_rollback(relate_connection conn, char **error_json);
 relate_status relate_checkpoint(relate_database db, char **error_json);
@@ -510,8 +530,9 @@ relate_value relate_value_map_get(relate_value v, const char *key);
  *   hour, minute, second, nanosecond (sub-second, 0-999999999):
  *     TIME, LOCAL_TIME, DATETIME, LOCAL_DATETIME
  *   offset_seconds (UTC offset): TIME, DATETIME
- *   zone: TIME, DATETIME — the IANA zone id ("Europe/Stockholm"), or ""
- *     when the value carries only an offset (always "" for TIME).
+ *   zone: TIME, DATETIME — the named-zone id ("Europe/Stockholm",
+ *     "UTC"), or "" when the value carries only an offset (always ""
+ *     for TIME).
  *     Result-owned.
  */
 relate_status relate_value_year(relate_value v, int64_t *out);
@@ -613,12 +634,13 @@ relate_status relate_params_put_string(relate_params p, const char *name, const 
 /*
  * Temporals from components.
  *   DATE, LOCAL_TIME, LOCAL_DATETIME: the wall clock only.
- *   TIME: the wall clock and offset_seconds. A non-NULL zone (an IANA
- *     region id, "America/New_York") supplies the offset instead, resolved
- *     at the current instant as Cypher's time({timezone: ...}) does; a
- *     TIME keeps no zone id (the walker's zone reads "").
+ *   TIME: the wall clock and offset_seconds. A non-NULL zone (a named
+ *     zone id, "America/New_York" or "UTC") supplies the offset instead,
+ *     resolved at the current instant as Cypher's time({timezone: ...})
+ *     does; a TIME keeps no zone id (the walker's zone reads "").
  *   DATETIME: the local wall clock and offset_seconds — or, with a
- *     non-NULL zone (an IANA region id, "Europe/Stockholm"), the zone,
+ *     non-NULL zone (a named zone id: an IANA region "Europe/Stockholm",
+ *     or a UTC/GMT-prefixed zone "UTC", "GMT+03:00"), the zone,
  *     which the value keeps (relate_value_zone reads it back). The
  *     offset is then resolved from the zone at that wall clock and
  *     offset_seconds is ignored: a DST overlap takes the earlier offset

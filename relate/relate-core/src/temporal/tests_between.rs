@@ -1,10 +1,13 @@
 //! Temporal `duration.between` tests: the pair-domain classification and the
 //! per-unit shaping, beside the functions they cover (the additive/scaling
-//! family stays in `tests_arith.rs`, the cross-module temporal behavior in
+//! family stays in `tests_arith.rs`, the zoned-pair suite in
+//! `tests_between_zoned.rs`, the cross-module temporal behavior in
 //! `tests.rs`, and the out-of-range sweep in `tests_ranges.rs`).
 
 use super::*;
 use crate::temporal::parse_iso;
+
+use super::test_support::assert_between_table;
 
 /// A `Temporal::Time` (offset-carrying time of day at UTC) fixture: the
 /// time-only domain's shared operand shape.
@@ -13,36 +16,6 @@ fn time_of_day(hour: u32, minute: u32) -> Temporal {
         time: NaiveTime::from_hms_opt(hour, minute, 0).unwrap(),
         offset: 0,
     }
-}
-
-/// The zoned-datetime path delegates to the exported resolver, keeping its
-/// `Option` contract: a zoned wall clock resolves, a DST gap yields `None`
-/// and surfaces as the path's existing error (ADR-0178).
-#[test]
-fn duration_between_zoned_wall_clock_delegates_to_resolver() {
-    let zoned = parse_iso("datetime", "2015-01-01T00:00[Europe/Stockholm]").unwrap();
-    let local = Temporal::LocalDateTime(
-        NaiveDate::from_ymd_opt(2015, 1, 1)
-            .unwrap()
-            .and_hms_opt(0, 0, 0)
-            .unwrap(),
-    );
-    assert_eq!(
-        duration_between(&local, &zoned).unwrap().iso_string(),
-        "PT0S"
-    );
-
-    let gap = Temporal::LocalDateTime(
-        NaiveDate::from_ymd_opt(2021, 3, 28)
-            .unwrap()
-            .and_hms_opt(2, 30, 0)
-            .unwrap(),
-    );
-    let gap_zone = parse_iso("datetime", "2021-03-28T01:00[Europe/Stockholm]").unwrap();
-    assert_eq!(
-        duration_between(&gap, &gap_zone),
-        Err(Error::ty("duration.between"))
-    );
 }
 
 /// The time-of-day domain has no months or days between operands, but a
@@ -119,18 +92,6 @@ fn time_of_day_with_unreadable_context_errors() {
         duration_between(&zoned, &ctx),
         Err(Error::ty("duration.between"))
     );
-}
-
-/// Run decomposition table rows: one `(operands, unit, expected)` triple
-/// per row, the shared assertion for every concern-split table below.
-fn assert_between_table(cases: &[(Temporal, Temporal, BetweenUnit, &str)]) {
-    for (a, b, unit, expected) in cases {
-        assert_eq!(
-            duration_between_unit(a, b, *unit).unwrap().iso_string(),
-            *expected,
-            "duration.between({a:?} → {b:?}, {unit:?})"
-        );
-    }
 }
 
 /// The month-end rows: a month counts only once the end day of month has
@@ -449,6 +410,62 @@ fn civil_rows_match_the_chrono_range() {
             civil_dt(2, 10, six),
             BetweenUnit::Full,
             "P1M4DT18H",
+        ),
+    ]);
+}
+
+/// An offset time against a datetime borrows the datetime's wall date at
+/// its own offset and compares instants (the reference engine's rule: a
+/// missing date takes the other argument's): `10:00Z` against
+/// `1999-12-31T23:59:59-05:00` is `PT18H59M59S`, where the time-of-day
+/// reading answered `PT-5H-1S`. The span stays all nanoseconds — the time
+/// side has no date to decompose — and the reverse direction negates it.
+#[test]
+fn offset_time_against_datetime_borrows_its_date() {
+    let t = |s: &str| parse_iso("time", s).unwrap();
+    let dt = |s: &str| parse_iso("datetime", s).unwrap();
+    let lt = |s: &str| parse_iso("localtime", s).unwrap();
+    let minus5 = dt("1999-12-31T23:59:59-05:00");
+    let new_york = dt("1999-12-31T23:59:59[America/New_York]");
+    use BetweenUnit::*;
+    assert_between_table(&[
+        // The repro shapes, both directions.
+        (t("10:00Z"), minus5.clone(), Full, "PT18H59M59S"),
+        (t("10:00Z"), minus5.clone(), Seconds, "PT18H59M59S"),
+        (minus5.clone(), t("10:00Z"), Full, "PT-18H-59M-59S"),
+        (minus5.clone(), t("10:00Z"), Seconds, "PT-18H-59M-59S"),
+        // An offset shift crossing midnight: whole hours, never `P1D…`;
+        // `inDays` counts the covered day, `inMonths` none.
+        (t("02:00Z"), minus5.clone(), Full, "PT26H59M59S"),
+        (t("02:00Z"), minus5.clone(), Days, "P1D"),
+        (t("02:00Z"), minus5.clone(), Months, "PT0S"),
+        (minus5.clone(), t("02:00Z"), Days, "P-1D"),
+        (t("10:00Z"), minus5.clone(), Days, "PT0S"),
+        (t("10:00Z"), minus5.clone(), Months, "PT0S"),
+        // Same-zone pairs read like their times of day.
+        (t("10:00Z"), dt("1999-12-31T23:59:59Z"), Full, "PT13H59M59S"),
+        (t("10:00-05:00"), minus5.clone(), Full, "PT13H59M59S"),
+        // A named-zone datetime: the time keeps its own offset.
+        (t("10:00Z"), new_york.clone(), Full, "PT18H59M59S"),
+        (t("02:00Z"), new_york.clone(), Full, "PT26H59M59S"),
+        (new_york.clone(), t("02:00Z"), Seconds, "PT-26H-59M-59S"),
+        // Unchanged controls: a local time reads the datetime's wall clock,
+        // and two offset times compare at UTC.
+        (
+            lt("10:00"),
+            dt("1999-12-31T23:59:59Z"),
+            Seconds,
+            "PT13H59M59S",
+        ),
+        (lt("10:00"), minus5.clone(), Full, "PT13H59M59S"),
+        (lt("10:00"), new_york, Full, "PT13H59M59S"),
+        (t("10:00+02:00"), t("09:00Z"), Full, "PT1H"),
+        // A date reads as midnight against a time.
+        (
+            parse_iso("date", "1999-12-31").unwrap(),
+            t("10:00Z"),
+            Full,
+            "PT10H",
         ),
     ]);
 }

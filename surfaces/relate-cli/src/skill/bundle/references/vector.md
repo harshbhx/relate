@@ -15,6 +15,13 @@ CREATE (:Article {
 });
 ```
 
+A plain list is not a `VECTOR` and stays a list (~48 B/coord resident). An
+undeclared vector — the importer header `vector{dimensions:N}` without
+`coordinateType`, or a legacy unkinded Arrow `vector-v1` marker over a float
+child — stores as **FLOAT16**: 2 B/coord, each coordinate rounded to the
+nearest binary16, out-of-range or non-finite refused. Declare
+`coordinateType` (`float`, `double`, ...) to keep FLOAT32/FLOAT64 exactly.
+
 ## Similarity functions
 
 `vector.similarity.cosine(a, b)` returns a **rebounded** similarity in `[0, 1]`
@@ -90,12 +97,27 @@ OPTIONS {indexConfig: {`vector.dimensions`: 384, `vector.similarity_function`: '
 The `indexConfig` map accepts:
 - `` `vector.dimensions` `` — the dimensionality of the indexed vectors (integer)
 - `` `vector.similarity_function` `` — `'cosine'` or `'euclidean'` (string)
+- `` `vector.default_search_expansion_factor` `` — the rerank-width multiplier:
+  the scan keeps the best `factor x LIMIT` rows by estimated score and reranks
+  those exactly. Higher is slower and more accurate. It is floored at 24 (the
+  stored Neo4j default 3.0 is raised to the floor) and capped at 1000.
 
 A vector index is schema metadata (name, label, property, dimensions,
-similarity function); Relate builds no ANN structure. Top-k search is an exact
-scan over the indexed vectors with a bounded top-k heap, so results are exact
-(no recall trade-off, no `ef`-style tuning) and cost grows linearly with the
-number of indexed vectors. The Neo4j HNSW tuning keys (`vector.hnsw.m`,
+similarity function); Relate builds no ANN structure. Top-k search scans the
+indexed vectors with a bounded top-k heap, so cost grows linearly with the
+number of indexed vectors and every returned score is exact. A BINARY-quantized
+index (the DDL default) is served by a two-stage scan: a cheap RaBitQ prune
+keeps a rerank window of `factor x LIMIT` rows, then those survivors are
+rescored exactly — the standard overfetch design, nothing after (ADR-0801).
+Every returned score is exact; the returned ids are approximate, and recall is
+set by the expansion factor. On real embeddings (Cohere Embed v3, 200 held-out
+queries) recall@10 measured 1.000 at the floor at both 100,000 x 1024 and
+1,000,000 x 1024, and recall@20 1.000 at 100,000 and 0.9997 at 1,000,000
+(per-query minimum 0.95); unstructured and degenerate data recall is lower,
+so raise the factor when it matters. Indexes with
+`vector.quantization.type: 'NONE'` or `'SCALAR'` keep the exact scan, and
+`RELATE_VECTOR_COMPANION=off` turns the companion off for every index that
+would use it. The Neo4j HNSW tuning keys (`vector.hnsw.m`,
 `vector.hnsw.ef_construction`) are accepted and reported for compatibility but
 do not change the scan.
 

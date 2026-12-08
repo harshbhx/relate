@@ -254,9 +254,13 @@ fn runtime_lists_convert_to_booleans_but_list_literals_do_not() {
 #[test]
 fn list_to_boolean_conversion_does_not_reach_a_quantifier_predicate() {
     // ADR-0458 §7 scopes the deprecated conversion to `AND`/`OR`/`XOR`/`NOT`
-    // operands. A list-valued quantifier WHERE predicate arrives as a plain
-    // variable, so validation sees no literal to reject — the executor's
-    // boolean-or-null reading is what keeps the scope.
+    // operands; a quantifier's `WHERE` predicate never converts. A
+    // list-valued quantifier predicate that arrives as a plain variable
+    // used to keep the executor's runtime reading; the scope-ordered
+    // pass now types the projection, and live 2026.10.2 (probed
+    // 2026-12-04, every quantifier spelling) refuses all four at compile
+    // time with the list coercion sentence — a stronger pin of the same
+    // scope: the predicate is *rejected*, never converted.
     let mut conn = connection();
     for query in [
         "WITH [1, 2] AS xs RETURN all(x IN [1, 2] WHERE xs) AS r",
@@ -266,7 +270,7 @@ fn list_to_boolean_conversion_does_not_reach_a_quantifier_predicate() {
     ] {
         let err = conn.query(query).unwrap_err().to_string();
         assert!(
-            err.contains("quantifier WHERE requires a boolean"),
+            err.contains("Coercion of list to boolean is not allowed"),
             "{query}: {err}"
         );
     }
@@ -370,29 +374,33 @@ fn absorbing_boolean_constants_still_resolve_the_other_operand() {
     }
 }
 
-/// Asserts the two absorbing-fold-over-`count` queries both the dead-value
-/// and the keyless-aggregation pins below exercise — shared so neither
-/// test re-derives the `(query, expected)` table or its assertion loop
-/// (`assert_comparison_cases` precedent, relate/relate/tests/common/mod.rs:730).
+/// Asserts the two absorbing-fold-over-`count` shapes the pins below
+/// exercise: the projection boolean operands the reference engine types
+/// during semantic analysis (live 2026.10.2, probed 2026-12-05), so the
+/// fold never runs — `count(*) OR true` and `count(n) AND false` are
+/// the compile-time `Type mismatch: expected Boolean but was Integer`
+/// rejections, under the `InvalidArgumentType` class.
 fn assert_absorbing_count_fold_queries(conn: &mut relate::Connection) {
-    for (query, expected) in [
-        ("MATCH (n:Person) RETURN (count(*) OR true) AS v", true),
-        ("MATCH (n:Person) RETURN (count(n) AND false) AS v", false),
+    for query in [
+        "MATCH (n:Person) RETURN (count(*) OR true) AS v",
+        "MATCH (n:Person) RETURN (count(n) AND false) AS v",
     ] {
-        assert_eq!(scalar_one(conn, query), Value::Bool(expected), "{query}");
+        let error = conn.query(query).unwrap_err().to_string();
+        assert!(
+            error.contains("InvalidArgumentType")
+                && error.contains("Type mismatch: expected Boolean but was Integer"),
+            "`{query}`: {error}"
+        );
     }
 }
 
 /// REL8-2583's fix moves the absorbing-constant fold from lowering (before
 /// variable resolution) to evaluation (after it): a dead operand's
 /// *variables* are always resolved now (above), but its *value* must still
-/// never be computed — `count(*) OR true` returns `true` without ever
-/// running the count, matching the pre-fix fold's runtime behavior, both
-/// through the scalar evaluator and the aggregate-projection evaluator
-/// (which binds and evaluates every enclosing child ahead of its own
-/// rebuild, so the fold has to run there too, or an aggregate call the
-/// fold discards would still be computed). The control is a left operand
-/// that does not decide: `NOT n.flag OR (1/n.divisor = 1)` keeps evaluating
+/// never be computed — the aggregate-operand spellings the fold used to
+/// answer are compile-time rejections now (the pin above), and the
+/// non-aggregate controls here still prove the value-skipping itself:
+/// `NOT n.flag OR (1/n.divisor = 1)` keeps evaluating
 /// the right side, so its division error still surfaces, while
 /// `n.flag OR (1/n.divisor = 1)` is decided by the left at runtime and
 /// answers `true` (ADR-0761).
@@ -417,23 +425,38 @@ fn absorbing_boolean_constants_still_skip_the_dead_operands_value() {
     );
 }
 
-/// `count(*) OR true` still contains an aggregate call at the projection's
-/// outermost level, so the projection is a keyless aggregation — one row
-/// for the whole match, not one per row the fold's runtime shortcut never
-/// visits — exactly like any other projection item that embeds an
-/// aggregate call inside a larger expression (`count(*) + 1`,
-/// `1 = count(*)`). Moving the fold to evaluation time (REL8-2583) changes
-/// nothing here: discovery (`ProjectionFields::items_aggregate`) finds the
-/// aggregate call by walking the expression tree before any fold ever
-/// runs, on both the pre-fix and the fixed lowering. `scalar_one`'s
-/// exactly-one-row assertion is the cardinality claim itself: it would
-/// fail against three rows if the projection were per-match instead of
-/// keyless.
+/// An aggregate call embedded in a larger projection expression still
+/// makes the projection a keyless aggregation — one row for the whole
+/// match, not one per row — whatever the embedding (`count(*) + 1`,
+/// `1 = count(*)`), exactly like any other projection item that embeds
+/// an aggregate call inside a larger expression. The boolean-operand
+/// spellings (`count(*) OR true`) reject at compile time (the pin
+/// above), and the `min`/`max` aggregates keep the fold's one-row
+/// answer beside a boolean constant — the reference answers those per
+/// row (its aggregation detection drops the call; probed 2026-12-05), a
+/// deliberate divergence this pin records on the engine's own side.
+/// `scalar_one`'s exactly-one-row assertion is the cardinality claim
+/// itself.
 #[test]
 fn absorbing_boolean_constants_inside_a_projection_stay_a_keyless_aggregation() {
     let mut conn = connection();
     run(&mut conn, "CREATE (:Person), (:Person), (:Person)");
 
+    assert_eq!(
+        scalar_one(&mut conn, "MATCH (n:Person) RETURN count(*) + 1 AS v"),
+        Value::Int(4)
+    );
+    assert_eq!(
+        scalar_one(&mut conn, "MATCH (n:Person) RETURN 1 = count(*) AS v"),
+        Value::Bool(false)
+    );
+    assert_eq!(
+        scalar_one(
+            &mut conn,
+            "MATCH (n:Person) RETURN (min(n.age) OR true) AS v"
+        ),
+        Value::Bool(true)
+    );
     assert_absorbing_count_fold_queries(&mut conn);
 }
 

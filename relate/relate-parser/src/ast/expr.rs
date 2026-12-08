@@ -1,6 +1,7 @@
 //! Expression nodes.
 
 use super::*;
+use relate_model::Span;
 
 /// One segment of a CIP-261 interpolated string literal.
 #[derive(Debug, Clone, PartialEq)]
@@ -11,9 +12,39 @@ pub enum InterpPart {
     Interp(Box<Expr>),
 }
 
+/// One expression node: its [`ExprKind`] and, when it was parsed from
+/// source, the byte range of its full text (ADR-0800). `None` marks a
+/// synthesized node (normalizer, desugaring, tests) and is never replaced by
+/// a fabricated range. Equality compares the kind only: a span never
+/// distinguishes two otherwise equal trees (plan caching, normalization and
+/// every AST-equality check ignore where a node was written).
+#[derive(Debug, Clone)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub span: Option<Span>,
+}
+
+impl PartialEq for Expr {
+    fn eq(&self, other: &Expr) -> bool {
+        self.kind == other.kind
+    }
+}
+
+impl Expr {
+    /// A node with an explicit (possibly absent) source span.
+    pub fn new(kind: ExprKind, span: Option<Span>) -> Expr {
+        Expr { kind, span }
+    }
+
+    /// A synthesized node: no source text stands behind it.
+    pub fn unspanned(kind: ExprKind) -> Expr {
+        Expr { kind, span: None }
+    }
+}
+
 /// All expression types.
 #[derive(Debug, Clone, PartialEq)]
-pub enum Expr {
+pub enum ExprKind {
     Literal(LiteralValue),
     List(Vec<Expr>),
     /// `PATH [n1, r1, n2, ...]` path constructor (preview `path-construction`):
@@ -61,6 +92,12 @@ pub enum Expr {
     /// parser never produces it and it references nothing, so no walker can
     /// mistake it for a variable.
     OptionValuePlaceholder,
+    /// The operand of a simple CASE whose test expression is not a stable
+    /// read, standing where the operand would be repeated in each `WHEN`'s
+    /// predicate (`parser/case.rs`). The operand itself is stored once in
+    /// [`CaseExpr::operand`] and evaluated once per CASE evaluation; the
+    /// placeholder names that value inside the arm predicates.
+    CaseOperand,
 }
 
 /// A literal value in the AST.
@@ -233,19 +270,19 @@ impl Expr {
     /// A plain (non-`DISTINCT`) function call node, the shape every
     /// parser-lowered special form (`trim`, `normalize`, `vector`, ...) takes.
     pub fn call(name: &str, args: Vec<Expr>) -> Expr {
-        Expr::FunctionCall(FunctionCallExpr {
+        Expr::unspanned(ExprKind::FunctionCall(FunctionCallExpr {
             name: SmallName::from_name(name),
             args,
             distinct: false,
-        })
+        }))
     }
 
     /// The expression with any wrapping parentheses stripped (the lowering
     /// unwraps them, so every classifier reads through them).
     pub fn unparen(&self) -> &Expr {
-        match self {
-            Expr::Paren(inner) => inner.unparen(),
-            other => other,
+        match &self.kind {
+            ExprKind::Paren(inner) => inner.unparen(),
+            _ => self,
         }
     }
 
@@ -253,8 +290,8 @@ impl Expr {
     /// (`n {.p}`), paren-transparent at the outer wrapper and the base
     /// alike -- the shape that carries its own variable's name.
     pub fn map_projection_var(&self) -> Option<&SmallName> {
-        if let Expr::MapProjection(mp) = self.unparen() {
-            if let Expr::Variable(v) = mp.expr.unparen() {
+        if let ExprKind::MapProjection(mp) = &self.unparen().kind {
+            if let ExprKind::Variable(v) = &mp.expr.unparen().kind {
                 return Some(v);
             }
         }
@@ -275,6 +312,26 @@ impl TypeExpr {
             TypeExpr::Vector { not_null, .. } => *not_null,
             TypeExpr::Union(_) => false,
         }
+    }
+
+    /// Whether this type simplifies to the bottom type `NOTHING` under
+    /// CIP-100's simplification rules (the same two rules
+    /// `CanonType::predefined` applies in `type_normalize`): `NOTHING`
+    /// in any nullability spelling, and `NULL NOT NULL` (whose one
+    /// value the `NOT NULL` excludes). The bottom type holds no values
+    /// at all -- not even null -- so a closed union's all-or-none `NOT
+    /// NULL` rule (CIP-86) gives it no vote.
+    pub(crate) fn simplifies_to_nothing(&self) -> bool {
+        matches!(
+            self,
+            TypeExpr::Predefined {
+                kind: PredefinedKind::Nothing,
+                ..
+            } | TypeExpr::Predefined {
+                kind: PredefinedKind::Null,
+                not_null: true,
+            }
+        )
     }
 
     /// The same type with `NOT NULL` applied. A closed union has no
@@ -388,10 +445,18 @@ pub struct StringMatchExpr {
 }
 
 /// CASE expression. The simple form's test operand is lowered at parse time
-/// into each `WHEN`'s equality comparison (`parser/case.rs`), so the stored
-/// model is the searched form only: every condition is a predicate.
+/// into each `WHEN`'s predicate (`parser/case.rs`), so every condition is a
+/// predicate. An operand that is a stable read (a variable, a property of
+/// one, a literal, a parameter) is repeated in each predicate; any other
+/// operand (a function call, an aggregate, a subquery, ...) is stored once
+/// in `operand` and each predicate reads it through [`ExprKind::CaseOperand`],
+/// so it is evaluated once per CASE evaluation, as the language requires.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CaseExpr {
+    /// The simple form's test operand when the predicates read it through
+    /// [`ExprKind::CaseOperand`]; `None` for the searched form and for a stable
+    /// operand repeated in the predicates.
+    pub operand: Option<Expr>,
     pub whens: Vec<WhenClause>,
     pub else_expr: Option<Expr>,
 }

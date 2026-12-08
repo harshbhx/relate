@@ -43,18 +43,18 @@ hide them (ADR-0200).
 | `--format MODE` | Alias of `--mode` (ADR-0239). `--output`/`-o` are errors whose did-you-mean names `--format` |
 | `--param N=V` | Bind a Cypher parameter (repeatable) |
 | `--fetch-params N=SRC` | Fetch an `http(s)` URL or read a file, parse it as JSON, and bind it as the parameter `N` (repeatable; ADR-0267). Parses in every build; the fetch needs the `fetch-params` Cargo feature (`full` and `agent`, not `minimal`) and fails closed at resolution without it (ADR-0270) |
-| `--snapshot-format parquet\|json\|markdown` | Snapshot codec for an **empty** directory (default parquet; json in builds without the `parquet` feature). `parquet` requires the `parquet` Cargo feature (in the `full` bundle, not `agent` or `minimal`); without it the open fails with `parquet snapshot codec is not compiled into this build (enable the "parquet" feature)`. `markdown` turns the empty directory into a vault of `Label/name.md` notes with engine state under `.relate/` (ADR-0406 — see the [storage formats reference](storage-formats.md) and the [Obsidian vault guide](../guides/obsidian-vault.md)). Stored in `manifest.json` (the markdown codec in the `.relate/` sidecar); do not mix codecs. `RELATE_SNAPSHOT_FORMAT` for empty URIs. |
+| `--snapshot-format parquet\|json\|markdown` | Snapshot codec for an **empty** directory (default parquet; json in builds without the `parquet` feature). `parquet` requires the `parquet` Cargo feature (in the `full` bundle, not `agent` or `minimal`); without it the open fails with `parquet snapshot codec is not compiled into this build (enable the "parquet" feature)`. `markdown` turns an empty or unbootstrapped vault directory into a vault of `Label/name.md` notes with engine state under `.relate/` (ADR-0406 — see the [storage formats reference](storage-formats.md) and the [Obsidian vault guide](../guides/obsidian-vault.md)); on `--read-only` / `--load`, unbootstrapped markdown vaults also auto-detect without the flag and load into memory with zero disk mutations (ADR-0807). Stored in `manifest.json` (the markdown codec in the `.relate/` sidecar); do not mix codecs. `RELATE_SNAPSHOT_FORMAT` for empty URIs. |
 | `--markdown-body-properties LIST` | Body properties of a **markdown** vault (ADR-0460): an ordered default list plus `Label=LIST` per-label entries; entries separated by `;`, names by `,`. The list's first entry renders as the note body (bare), each subsequent one as a `## <property>` section — the heading's first word is a case-insensitive marker (`## Notes` and `## notes Title of the notes` both open the `notes` section, the trailing text becoming its first line with its heading kept: `## Title of the notes`), readable and editable in Obsidian; a listed property that is absent or non-text stays frontmatter. Unconfigured, the body is the single `body` property (ADR-0406). Recorded in the vault's `.relate/manifest.json` at every checkpoint, so later opens need no flag; `RELATE_MARKDOWN_BODY_PROPERTIES` for opens without it. A set configuration on a non-markdown store fails the open. |
 | `--wal-dir DIR` | WAL directory (default `<DATABASE>/wal`) |
 | `--checkpoint-interval-secs N` | Timed checkpoint period; `0` disables. Persistent URIs only |
 | `--durability-mode full\|everysecond\|snapshot` | WAL durability policy (default `full`; `RELATE_DURABILITY_MODE`) |
 | `--logical-graph-size-limit SIZE` | Live graph + index cap in logical bytes (`mb`/`mib`/`gb`/`gib`; `0` or unset is unlimited) |
 | `--concurrent-logical-workspace-limit SIZE` | Shared logical-workspace pool (`mb`/`mib`/`gb`/`gib`; ADR-0452). A positive value turns admission on. Omit, or an unset `RELATE_CONCURRENT_LOGICAL_WORKSPACE_LIMIT`, leaves it off. `0` is rejected |
-| `--max-traversal-depth N` | Largest explicit traversal hop bound a statement may ask for (LABS-610, ADR-0466): an `*1..N` / `{1,N}` bound above it fails at admission with `TraversalDepthExceeded` (syntax error). Values are 1 through 2000; unset uses `RELATE_MAX_TRAVERSAL_DEPTH`, then 500. A safety limit, not a database limit — raising it risks a stack overflow on small-stack platforms |
+| `--max-traversal-depth N` | Largest explicit traversal hop bound a statement may ask for (LABS-610, ADR-0466): an `*1..N` / `{1,N}` bound above it fails at admission with `TraversalDepthExceeded` (syntax error). Values are 1 through 2000; unset uses `RELATE_MAX_TRAVERSAL_DEPTH`, then 500. A safety limit, not a database limit — var-length `MATCH` walks are stack-safe at any depth the limit admits (ADR-0758); the classic pattern-predicate walker still recurses per hop, so raising it towards 2000 on small-stack platforms (WASM) is deliberate |
 | `--safe` / `--no-safe` | Opt-in safe mode (LABS-680, ADR-0477), off by default and never auto-detected. Refuses two agent-typical shapes as `SafeModeViolation` (syntax error, exit 6): a `CREATE`/`MERGE` of a new named node without a label, and a `MATCH` read whose final `RETURN`/`WITH` has no `LIMIT` and no reducing aggregate (`collect()` does not count; constant-only returns and write tails are exempt). `--no-safe` negates; `RELATE_SAFE_MODE=1/0` sets the default. Policy, not a database limit |
 | `--max-rows N` | Print at most `N` rows per statement; `0` is unlimited. Default: `100` under a detected agent harness with stdout not a terminal, unlimited otherwise (`RELATE_MAX_ROWS`). A cut result warns on stderr and exits `0` (ADR-0196) |
 | `--timeout DURATION` | Cancel a statement that runs longer than the bound (ADR-0241): bare number = seconds, `ms`/`s`/`m` suffixes, fractions allowed; `0` disables (default). A timed-out statement prints `Error: query timed out after <duration>` and exits `7` (`code: "timeout"` in the JSON error envelope) |
-| `--read-only[=FRESHNESS]` | Open an existing database, reject writes, and do not checkpoint or migrate (ADR-0136; the ADR-0480 spelling). A native directory can be open beside the writer. A `.rl` file opens only while no writer holds it. `:memory:` rejects writes and creates nothing. FRESHNESS is `snapshot` (the default: the frozen state at open) or `live` — tail the WAL of a native directory and reload if a checkpoint leaves a gap (the former `--follow`, ADR-0137; refused for `.rl` and `:memory:`). The value is attached-form only, and the flag is once-only. |
+| `--read-only[=FRESHNESS]` | Open an existing database, reject writes, and do not checkpoint or migrate (ADR-0136; the ADR-0480 spelling). A native directory can be open beside the writer. A `.rl` file opens only while no writer holds it. `:memory:` rejects writes and creates nothing. Under `snapshot`, an unbootstrapped markdown vault loads directly into memory with zero disk mutations (auto-detected from `.md` files or committed ontology, or on any existing directory with `--snapshot-format markdown`; ADR-0807). FRESHNESS is `snapshot` (the default: the frozen state at open) or `live` — tail the WAL of a native directory and reload if a checkpoint leaves a gap (the former `--follow`, ADR-0137; refused for `.rl`, `:memory:`, and unbootstrapped markdown vaults because no WAL exists). The value is attached-form only, and the flag is once-only. |
 | `--namespace NAME` | Session namespace for the run: `neo4j` (default), `system`, or `system_ontologies`, case-insensitive (ADR-0118). Every statement without `USE` targets it; an unknown name exits 2 with the usage line and a `--help` hint before the store opens. `system_ontologies` is visible only under `RELATE_PREVIEW=ontology` (ADR-0593): without the opt-in the store opens but the session connect fails — exit 6 with `Graph not found: system_ontologies`, the same rejection an unknown name's parse gives pre-open — and `SHOW DATABASES` lists the two CE rows. With the opt-in it is visible but not queryable (ADR-0242): only the ADR-0116 §2 administration commands (`SHOW DATABASES`, `ALTER DATABASE … SET DEFAULT LANGUAGE`) run from there; every other statement routed to it, reads included, exits 6 with 42N17's `This database is not queryable. Use the db.ontology.* procedures on the user database 'neo4j' instead.` Not accepted by `pull`. Example: `relate --database ./store.rl --namespace system -c 'SHOW DATABASES'` |
 | `-c, --command CYPHER` | One-shot statement or `;`-separated list (same as positional `QUERY` / `STATEMENT`) |
 | `-version` | Show version and license and exit. The text form is two lines — `Relate v<version>` then `License: Apache 2.0 (binary)` (ADR-0432); with `--json` it prints one JSON object with the `license` member instead (ADR-0193, ADR-0432) |
@@ -67,11 +67,16 @@ All flags also accept a double-dash form (`--json`, `--csv`, etc.).
 session (ADR-0200), built into every bundle. `-d` / `--database` sets the
 store (default `:memory:`) on `query`, on the path-first form, on `pull`,
 and on `info`. Session flags (`--json`, `--param`, `--read-only`, …) apply
-the same way on `query` and on the path-first form.
+the same way on `query` and on the path-first form. The one verb-scoped
+flag is `--classify` (ADR-0773): classify each statement instead of running
+it — the plan-derived query type (`queryType` in the machine modes), plan
+tree and plan-time notifications, rendered like an `EXPLAIN` result, nothing
+executed. The bare path-first form rejects `--classify` as an unknown flag.
 
 ```bash
 relate query "RETURN 2" --database /tmp/triha/my-db
 relate query --database ./friends "MATCH (p:Person) RETURN p.name"
+relate query --classify "PROFILE CREATE (n)"
 ```
 
 ### Clone
@@ -364,11 +369,11 @@ the binary — never the license text:
 
 ```bash
 $ relate -version
-Relate v1.5.1
+Relate v1.6.1
 License: Apache 2.0 (binary)
 
 $ relate --version --json
-{"arch":"aarch64","license":"Apache 2.0 (binary)","name":"relate","os":"macos","version":"1.5.1"}
+{"arch":"aarch64","license":"Apache 2.0 (binary)","name":"relate","os":"macos","version":"1.6.1"}
 ```
 
 ### Output safety

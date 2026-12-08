@@ -3,13 +3,11 @@
 //! sentinels, and the seek picks the plan tree narrates from the same
 //! derivation.
 
-use relate_ir::{
-    orient, pattern_prop_key, var_prop, walk_clauses, BinaryOp, Clause, Expr, NodePattern,
-};
+use relate_ir::{orient, pattern_prop_key, var_prop_token, BinaryOp, Clause, Expr, NodePattern};
 use relate_names::{NamedToken, SmallName, Token};
 
 use super::selectivity::{self, SelectivityBucket};
-use crate::plan::{walk_plan_parts, LogicalPlan};
+use crate::plan::{walk_plan_clauses, LogicalPlan};
 use crate::stats::{ContainsCount, PatternStats, Provenance};
 
 /// Synthetic row counts for the rank fallback. A higher rank is cheaper,
@@ -24,6 +22,10 @@ pub(super) const RANK_BARE: u128 = 1 << 62;
 /// difference is noise.
 const RANGE_SEEK_WIN_FLOOR: u64 = 256;
 
+/// ADR-0493's quarter-population crossover factor: shared by [`range_seek_wins`]
+/// and [`plain_limit_declines_mixed_union`].
+const ADR_0493_CROSSOVER_FACTOR: u64 = 4;
+
 /// ADR-0493's range-seek crossover — the one policy both the ladder's
 /// range level (here) and the executor funnel's `Seek::Range` serve
 /// (pattern_walk/candidates) consult, so pricing and execution can never
@@ -36,7 +38,7 @@ const RANGE_SEEK_WIN_FLOOR: u64 = 256;
 /// is cheaper. Revisit when the seek becomes id-only (LABS-853) — the
 /// fraction is expected to rise.
 pub(crate) fn range_seek_wins(window: u64, label_rows: u64) -> bool {
-    window <= RANGE_SEEK_WIN_FLOOR || window * 4 < label_rows
+    window <= RANGE_SEEK_WIN_FLOOR || window * ADR_0493_CROSSOVER_FACTOR < label_rows
 }
 
 /// ADR-0493's crossover population — the scan a range seek replaces is
@@ -65,6 +67,25 @@ pub fn crossover_scan_rows<L>(
 /// consumers apply, so pricing and execution decline the same windows.
 pub fn range_seek_gated(window: u64, scan_rows: Option<u64>) -> bool {
     scan_rows.is_some_and(|scan| !range_seek_wins(window, scan))
+}
+
+/// Maximum ratio of total store node slots to crossover-declined rows for a
+/// full-store fallback scan to stay bounded relative to the union's label scan.
+const PLAIN_LIMIT_FALLBACK_FACTOR: u64 = 4;
+
+/// Whether a plain `SKIP+LIMIT` bound (`want`, no `ORDER BY` / `DISTINCT`)
+/// should decline a mixed-crossover disjunction union upfront rather than
+/// materializing and sorting it. Fires only when halting at `want` saves at
+/// least `ADR_0493_CROSSOVER_FACTOR`x work (which implies `declined_rows > 0`)
+/// and the store is not dominated by unrelated labels
+/// (`approx_store_nodes <= PLAIN_LIMIT_FALLBACK_FACTOR * declined_rows`).
+pub fn plain_limit_declines_mixed_union(
+    want: u64,
+    declined_rows: u64,
+    approx_store_nodes: u64,
+) -> bool {
+    want.saturating_mul(ADR_0493_CROSSOVER_FACTOR) < declined_rows
+        && approx_store_nodes <= declined_rows.saturating_mul(PLAIN_LIMIT_FALLBACK_FACTOR)
 }
 
 /// One canonical endpoint ladder (LABS-351): a bound variable is one
@@ -421,12 +442,13 @@ fn contains_hits<'a>(
     where_conjuncts
         .into_iter()
         .filter_map(|expr| contains_prop(expr, var))
-        .flat_map(|(prop, needle)| {
-            node.labels
-                .iter()
-                .map(move |label| (label, prop.clone(), needle))
+        .filter_map(|(prop, needle)| {
+            min_over_labels(
+                node,
+                |label| stats.contains_rows(label, &prop, needle),
+                |count| count.rows(),
+            )
         })
-        .filter_map(|(label, prop, needle)| stats.contains_rows(label, &prop, needle))
         .min_by_key(|count| count.rows())
         .map(|count| match count {
             ContainsCount::TextIndex(rows) => Estimate::Measured(u128::from(rows)),
@@ -512,27 +534,23 @@ pub fn plan_value_buckets(
     stats: &dyn PatternStats,
 ) -> Vec<Option<SelectivityBucket>> {
     let mut buckets = Vec::new();
-    walk_plan_parts(plan, &mut |part| {
-        walk_clauses(
-            part,
-            &mut |clause| {
-                let Clause::Match {
-                    patterns,
-                    where_clause,
-                    ..
-                } = clause
-                else {
-                    return;
-                };
-                let conjuncts = where_conjuncts_of(where_clause.as_ref());
-                for pattern in patterns {
-                    for node in &pattern.nodes {
-                        buckets.extend(node_value_buckets(node, conjuncts.iter().copied(), stats));
-                    }
-                }
-            },
-            &mut |_| {},
-        );
+    // The canonical full-plan clause walk — one call, no hand-rolled
+    // part-outer plus nested-walk spelling with no-op callbacks.
+    walk_plan_clauses(plan, &mut |clause| {
+        let Clause::Match {
+            patterns,
+            where_clause,
+            ..
+        } = clause
+        else {
+            return;
+        };
+        let conjuncts = where_conjuncts_of(where_clause.as_ref());
+        for pattern in patterns {
+            for node in &pattern.nodes {
+                buckets.extend(node_value_buckets(node, conjuncts.iter().copied(), stats));
+            }
+        }
     });
     buckets
 }
@@ -572,11 +590,8 @@ fn each_conjunct<'a>(expr: &'a Expr, visit: &mut impl FnMut(&'a Expr)) {
 /// `var`. [`key_named`] and the selectivity pricing's `targeted_property`
 /// both derive from it.
 pub(super) fn var_key<'a>(expr: &'a Expr, var: &SmallName) -> Option<(&'a SmallName, Token)> {
-    let Expr::Property { key_id, .. } = expr else {
-        return None;
-    };
-    let (name, key) = var_prop(expr)?;
-    (name == var).then_some((key, *key_id))
+    let (name, key, token) = var_prop_token(expr)?;
+    (name == var).then_some((key, token))
 }
 
 /// `key_of` with the key beside its plan-resolved token.

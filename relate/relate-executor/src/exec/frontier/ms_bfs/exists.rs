@@ -144,6 +144,18 @@ pub(crate) struct BatchExistsConjunct<'a> {
     other_conjuncts: Vec<Expr>,
 }
 
+/// Whether any top-level conjunct in `conjuncts` is eligible for 64-lane MS-BFS
+/// batch `[NOT] EXISTS { (s)-[:R*]->(:T) }` evaluation on `required_var`.
+pub(crate) fn has_batch_exists_conjunct(
+    ctx: ExecCtx<'_>,
+    conjuncts: &[Expr],
+    required_var: Option<&SmallName>,
+) -> bool {
+    conjuncts
+        .iter()
+        .any(|expr| extract_batch_exists(ctx, expr, required_var).is_some())
+}
+
 /// Inspect `where_expr` for a top-level `AND` conjunct of the form
 /// `EXISTS { MATCH (s)-[:R*]->(:T) [WHERE ...] }` or its `NOT` negation
 /// whose subquery compiles via `compile_frontier(..., Consumer::Exists, ...)`
@@ -262,13 +274,21 @@ fn other_conjuncts_hold(ctx: ExecCtx<'_>, row: &Row, conjuncts: &[Expr]) -> Resu
     Ok(true)
 }
 
+/// Outcome of [`try_match_exists_batch`]: served, structurally declined
+/// (clause-level, independent of entering rows and test stand-down flags),
+/// or row-dependently declined.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BatchExistsOutcome {
+    Served,
+    StructuralDecline,
+    RowDecline,
+}
+
 /// Batched correlated `EXISTS` fast path for a single-node `MATCH (s:S) WHERE [NOT] EXISTS { (s)-[:R*]->(:T) }`.
 ///
 /// Streams candidates in 64-node chunks through [`exists_batch_with_ws`] and
 /// feeds surviving rows directly into `projection` / `fold` (or `on_row` for
 /// unreduced rows) without materializing an unbounded intermediate `Vec<Row>`.
-/// Returns `Ok(true)` if the batch path served the clause, `Ok(false)` to
-/// decline cleanly to the caller.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_match_exists_batch(
     ctx: ExecCtx<'_>,
@@ -280,36 +300,44 @@ pub(crate) fn try_match_exists_batch(
     projection: Option<&SinkProjection<'_>>,
     fold: Option<&dyn RowFold>,
     mut on_row: impl FnMut(Row) -> Result<()>,
-) -> Result<bool> {
-    if optional || has_cap || rows.is_empty() {
-        return Ok(false);
+) -> Result<BatchExistsOutcome> {
+    if optional || has_cap {
+        return Ok(BatchExistsOutcome::StructuralDecline);
+    }
+    if rows.is_empty() {
+        return Ok(BatchExistsOutcome::RowDecline);
     }
     let Some(where_expr) = where_clause else {
-        return Ok(false);
+        return Ok(BatchExistsOutcome::StructuralDecline);
     };
     let [pattern] = patterns else {
-        return Ok(false);
+        return Ok(BatchExistsOutcome::StructuralDecline);
     };
     if pattern.selector.is_some()
         || pattern.has_path_name()
         || pattern.where_clause.is_some()
         || pattern.is_shortest_path_function
     {
-        return Ok(false);
+        return Ok(BatchExistsOutcome::StructuralDecline);
     }
     let [PatternElement::Node(outer_node)] = pattern.elements.as_slice() else {
-        return Ok(false);
+        return Ok(BatchExistsOutcome::StructuralDecline);
     };
     // An inline node `WHERE` (`(s:S WHERE ...)`) is evaluated by the walker's
     // `candidate_passes`; decline cleanly rather than bypassing it.
     if outer_node.where_clause.is_some() {
-        return Ok(false);
+        return Ok(BatchExistsOutcome::StructuralDecline);
     }
     let Some(outer_var) = outer_node.variable.as_ref() else {
-        return Ok(false);
+        return Ok(BatchExistsOutcome::StructuralDecline);
     };
     let Some(extracted) = extract_batch_exists(ctx, where_expr, Some(outer_var)) else {
-        return Ok(false);
+        let stood_down = super::super::frontier_family_stood_down(ctx.graph.base());
+        return Ok(if stood_down {
+            BatchExistsOutcome::RowDecline
+        } else {
+            BatchExistsOutcome::StructuralDecline
+        });
     };
 
     let reduce = (projection.is_some() || fold.is_some()).then_some(MatchReduce {
@@ -330,7 +358,7 @@ pub(crate) fn try_match_exists_batch(
             &extracted.other_conjuncts,
         )?;
         if candidates.len() < 2 {
-            return Ok(false);
+            return Ok(BatchExistsOutcome::RowDecline);
         }
         let mut ws = MsBfsWorkspace::new(ctx.graph)?;
         let mut chunk_ids: Vec<NodeId> = Vec::with_capacity(LANES);
@@ -369,7 +397,7 @@ pub(crate) fn try_match_exists_batch(
                 }
             }
         }
-        return Ok(true);
+        return Ok(BatchExistsOutcome::Served);
     }
 
     // Multiple entering rows: engage only when >= 2 rows, every row binds
@@ -380,7 +408,7 @@ pub(crate) fn try_match_exists_batch(
                 || row_correlates_other_sub_var(r, &extracted.seed_var, &extracted.sub_vars)
         })
     {
-        return Ok(false);
+        return Ok(BatchExistsOutcome::RowDecline);
     }
     let mut ws = MsBfsWorkspace::new(ctx.graph)?;
     let mut chunk_ids: Vec<NodeId> = Vec::with_capacity(LANES);
@@ -417,7 +445,7 @@ pub(crate) fn try_match_exists_batch(
             }
         }
     }
-    Ok(true)
+    Ok(BatchExistsOutcome::Served)
 }
 
 /// Compile a clause's `WHERE` once ahead of a per-row loop, returning a

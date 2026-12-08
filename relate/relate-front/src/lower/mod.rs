@@ -68,10 +68,16 @@ fn front_validation_error(error: relate_error::EngineError) -> Error {
     // The concatenation operand mismatch is the one front check whose class
     // differs from the historical `SyntaxError` flattening (CIP-144 expects
     // `TypeError`); every other kind keeps its rendered syntax error.
-    if error.kind() == relate_error::ErrorKind::InvalidConcatenationOperand {
+    let typed = if error.kind() == relate_error::ErrorKind::InvalidConcatenationOperand {
         Error::ty(text)
     } else {
         Error::syntax(text)
+    };
+    // The check's source span rides the error as data (ADR-0800); the text
+    // above is unchanged.
+    match error.span() {
+        Some(span) => typed.at(span),
+        None => typed,
     }
 }
 
@@ -96,7 +102,7 @@ fn validate_statement(
     //    a rule violation cannot hide inside nesting. The traversal-depth
     //    admission limit (LABS-610) and the safe-mode shape rules (LABS-680)
     //    ride the same battery.
-    crate::validate::validate_statement_tree_with_policy(stmt, policy)
+    crate::validate::validate_statement_tree_with_policy(stmt, policy, options)
         .map_err(front_validation_error)?;
     // 2. The scope-sensitive validators -- they track bindings across the
     //    clauses of one linear statement body, which a nested body cannot do
@@ -126,6 +132,18 @@ fn validate_statement(
         // on a zero-row `MATCH` too. Runs last, after the historical
         // statement battery, so first-error precedence is unchanged.
         crate::validate::validate_scoped_dynamic_operands(stmt, params),
+        // The statically-typed builtin arguments over the same
+        // admission-time constants: a pattern-bound entity, a variable
+        // projected from a statically-known expression, a call's declared
+        // return, a bound parameter. Appended after the dynamic-operand
+        // rule, so every earlier validator keeps its first error.
+        crate::validate::validate_static_argument_types(stmt, params),
+        // The boolean positions over the same admission-time bindings: a
+        // variable projected from a statically-known expression, an
+        // UNWIND element, a pattern binding — the reference engine types
+        // them during semantic analysis whatever the row count. Appended
+        // last, so every earlier validator keeps its first error.
+        crate::validate::validate_scoped_boolean_positions(stmt, options.preview),
     ] {
         if let Err(error) = validation {
             return Err(front_validation_error(error));
@@ -148,27 +166,55 @@ pub(crate) fn validate_statement_for_test(stmt: &cl::Statement) -> Result<()> {
     )
 }
 
+/// A statement lowered with its `RETURN … NEXT` boundaries fused into
+/// `WITH`s (ADR-0766): what every statement, `CALL` body and `WHEN` branch
+/// runs.
 fn lower_statement_impl(stmt: &cl::Statement) -> Result<mdb::Query> {
-    // The `EXPLAIN`/`PROFILE` preamble (`stmt.preamble`) is not lowered:
-    // it rides out of band on `LoweredStatement`
-    // (`crate::parse_and_lower_statement`) and is honored by the connection
-    // layer, which renders the plan without executing (EXPLAIN) or with
-    // statistics (PROFILE). Lowering always produces the wrapped statement's
-    // real query.
+    lower_statement_stages(stmt).map(next_fuse::fuse_next_returns)
+}
+
+fn lower_value_defs(value_defs: &[cl::ValueClause]) -> Result<Vec<mdb::ValueClause>> {
+    value_defs
+        .iter()
+        .map(|vc| {
+            Ok(mdb::ValueClause {
+                bindings: vc
+                    .bindings
+                    .iter()
+                    .map(|b| {
+                        Ok(mdb::ValueBinding {
+                            name: b.name.clone(),
+                            expr: lower_expr(&b.expr)?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+            })
+        })
+        .collect()
+}
+
+/// A statement lowered with every `NEXT` stage kept as its own stage. A
+/// subquery-expression body (`EXISTS`/`COUNT`/`COLLECT`) reads this form:
+/// the planner's mid-chain shadowing rule (42N07) inspects each stage's
+/// export, which a fused boundary would no longer show.
+fn lower_statement_stages(stmt: &cl::Statement) -> Result<mdb::Query> {
     let mut parts = vec![mdb::SingleQuery {
+        value_defs: lower_value_defs(&stmt.arm_value_defs)?,
         clauses: lower_clauses(&stmt.clauses)?,
     }];
     let mut union_all = Vec::new();
-    for (arm, all) in crate::ast::collect::union_arms(stmt.union.as_deref()) {
-        union_all.push(all);
+    for (arm, kind) in crate::ast::collect::union_arms(stmt.union.as_deref()) {
+        union_all.push(kind == crate::ast::collect::UnionKind::All);
         parts.push(mdb::SingleQuery {
+            value_defs: lower_value_defs(&arm.arm_value_defs)?,
             clauses: lower_clauses(&arm.clauses)?,
         });
     }
     Ok(mdb::Query {
+        value_defs: lower_value_defs(&stmt.value_defs)?,
         parts,
         union_all,
-        next: lower_boxed(stmt.next.as_deref(), lower_statement_impl)?,
+        next: lower_boxed(stmt.next.as_deref(), lower_statement_stages)?,
     })
 }
 
@@ -261,7 +307,13 @@ fn lower_grouping_key(key: &cl::Expr, items: &[cl::ReturnItem]) -> Result<mdb::E
         // GBN1.5: the key rewrites through the self-shadowing alias.
         (Some((item, prop)), _) => mdb::Expr::property(lower_expr(&item.expr)?, prop.clone()),
         // Alias reference: the aliased item's expression.
-        (None, cl::Expr::Variable(name)) => items
+        (
+            None,
+            cl::Expr {
+                kind: cl::ExprKind::Variable(name),
+                ..
+            },
+        ) => items
             .iter()
             .find(|i| crate::validate::is_aliased(i, name))
             .map(|i| lower_expr(&i.expr))
@@ -295,6 +347,8 @@ fn lower_group_by(
 mod clause;
 mod existence;
 mod expr;
+mod literal_chain;
+mod next_fuse;
 mod pattern;
 mod search_filter;
 

@@ -16,6 +16,7 @@ struct ReduceHead {
 
 impl<'a> Parser<'a> {
     pub(in crate::parser) fn parse_list_literal(&mut self) -> ParseResult<Expr> {
+        let start = self.start_offset();
         self.next_token(); // consume [
                            // The opener's token index — the comprehension-WHERE context's
                            // scan span for the list and pattern comprehension forms this
@@ -24,7 +25,7 @@ impl<'a> Parser<'a> {
 
         if self.peek_type() == TokenType::RightBracket {
             self.next_token();
-            return Ok(Expr::List(Vec::new()));
+            return Ok(self.node(ExprKind::List(Vec::new()), start));
         }
 
         let first = self.peek().clone();
@@ -68,12 +69,15 @@ impl<'a> Parser<'a> {
                     };
 
                     self.expect(TokenType::RightBracket)?;
-                    return Ok(Expr::ListComprehension(Box::new(ListComprehensionExpr {
-                        variable,
-                        list_expr,
-                        where_expr,
-                        map_expr,
-                    })));
+                    return Ok(self.node(
+                        ExprKind::ListComprehension(Box::new(ListComprehensionExpr {
+                            variable,
+                            list_expr,
+                            where_expr,
+                            map_expr,
+                        })),
+                        start,
+                    ));
                 }
             } else {
                 // Pattern comprehension with path variable: [p = (n)-->() | expr].
@@ -118,7 +122,7 @@ impl<'a> Parser<'a> {
             self.next_token();
         }
         self.expect(TokenType::RightBracket)?;
-        Ok(Expr::List(elements))
+        Ok(self.node(ExprKind::List(elements), start))
     }
 
     /// Speculative gate for the `=` of a would-be pattern comprehension
@@ -131,6 +135,12 @@ impl<'a> Parser<'a> {
     /// expressions and GPM forms (`(n:A|B)-->()`, `(IS A&B)-->()`), bare
     /// node or juxtaposed bodies (`(n)`, `(a)(b)`), parenthesized subpaths
     /// (`((q = (a)-->(b)))`) and the `shortestPath(...)` wrapper alike.
+    /// The gate answers only "a pattern follows the `=`", so it stays on
+    /// the general grammar: a juxtaposed body still commits to the
+    /// comprehension reading, where the committing parse
+    /// (`parse_pattern_comprehension_path`) applies the comprehension
+    /// body's own grammar and rejects the juxtaposed pair at the second
+    /// element's `(`.
     ///
     /// The probe is invisible when it does not commit: the token position
     /// and every clause-level side-effect flag the parse can set (the
@@ -203,19 +213,21 @@ impl<'a> Parser<'a> {
         opener: usize,
     ) -> ParseResult<Expr> {
         // A pattern comprehension's inner pattern is its own pattern
-        // context for the quantifier-mixing check: its quantifier forms
-        // accumulate into the clause's comprehension-scoped flags instead
-        // of combining with the clause's own forms (a legacy `[:R*1..2]`
-        // inside a comprehension nested in a quantified path pattern's
-        // WHERE is legal -- Neo4j QuantifiedPathPatternAcceptance -- while
-        // two comprehensions' forms still combine with each other through
+        // context for the clause-local group: its label facts never
+        // reach the enclosing clause's INSERT rejections, and its
+        // quantifier forms accumulate into the clause's
+        // comprehension-scoped flags instead of combining with the
+        // clause's own forms (a legacy `[:R*1..2]` inside a
+        // comprehension nested in a quantified path pattern's WHERE is
+        // legal -- Neo4j QuantifiedPathPatternAcceptance -- while two
+        // comprehensions' forms still combine with each other through
         // the shared accumulators). See
-        // `comprehension_quantifiers`.
-        let saved = std::mem::take(&mut self.side_effects.quantifiers);
-        let pattern = self.parse_pattern_path();
-        let inner = std::mem::replace(&mut self.side_effects.quantifiers, saved);
-        self.side_effects.comprehension_quantifiers.absorb(inner);
-        let pattern = pattern?;
+        // `ClauseLocalState::fold_pattern_context` (via
+        // `with_pattern_comprehension_body`).
+        // The comprehension starts at its opening `[`.
+        let start = self.tokens[opener].offset;
+        let pattern =
+            self.with_pattern_comprehension_body(Self::parse_pattern_comprehension_path)?;
 
         // A pattern comprehension always needs `| <map>`, so a `]` right
         // after the scanned label chain proves `|` was the separator.
@@ -231,14 +243,15 @@ impl<'a> Parser<'a> {
         let map_expr = self.parse_expression()?;
         self.expect(TokenType::RightBracket)?;
 
-        Ok(Expr::PatternComprehension(Box::new(
-            PatternComprehensionExpr {
+        Ok(self.node(
+            ExprKind::PatternComprehension(Box::new(PatternComprehensionExpr {
                 path_variable: path_var,
                 pattern,
                 where_expr,
                 map_expr,
-            },
-        )))
+            })),
+            start,
+        ))
     }
 
     /// Parses an expression that sits inside a comprehension whose
@@ -372,7 +385,9 @@ impl<'a> Parser<'a> {
             // before the `{` was consumed) — the comprehension-WHERE
             // context's scan span begins exactly there.
             if let Ok(comprehension) = self.map_comprehension_tail(key_var, value_var, start) {
-                return Some(Expr::MapComprehension(Box::new(comprehension)));
+                // `start` is the opening `{`'s token index.
+                let brace = self.tokens[start].offset;
+                return Some(self.node(ExprKind::MapComprehension(Box::new(comprehension)), brace));
             }
         }
         // The one rewind: every failure above falls through to here.
@@ -590,6 +605,7 @@ impl<'a> Parser<'a> {
     }
 
     pub(in crate::parser) fn parse_reduce_expr(&mut self) -> ParseResult<Expr> {
+        let start = self.start_offset();
         self.next_token(); // consume REDUCE
         let ReduceHead {
             accumulator,
@@ -600,17 +616,21 @@ impl<'a> Parser<'a> {
         } = self.parse_reduce_head("reduce")?;
         self.expect(TokenType::RightParen)?;
 
-        Ok(Expr::Reduce(Box::new(ReduceExpr {
-            accumulator,
-            init_expr,
-            variable,
-            list_expr,
-            expression,
-        })))
+        Ok(self.node(
+            ExprKind::Reduce(Box::new(ReduceExpr {
+                accumulator,
+                init_expr,
+                variable,
+                list_expr,
+                expression,
+            })),
+            start,
+        ))
     }
 
-    pub(in crate::parser) fn parse_allreduce_expr(&mut self) -> ParseResult<Expr> {
-        // The 'allReduce' identifier token has already been consumed by the caller.
+    pub(in crate::parser) fn parse_allreduce_expr(&mut self, start: u32) -> ParseResult<Expr> {
+        // The 'allReduce' identifier token has already been consumed by the
+        // caller, which passes its offset as `start`.
         let ReduceHead {
             accumulator,
             init_expr,
@@ -622,13 +642,16 @@ impl<'a> Parser<'a> {
         let predicate = self.parse_expression()?;
         self.expect(TokenType::RightParen)?;
 
-        Ok(Expr::AllReduce(Box::new(AllReduceExpr {
-            accumulator,
-            init_expr,
-            variable,
-            list_expr,
-            expression,
-            predicate,
-        })))
+        Ok(self.node(
+            ExprKind::AllReduce(Box::new(AllReduceExpr {
+                accumulator,
+                init_expr,
+                variable,
+                list_expr,
+                expression,
+                predicate,
+            })),
+            start,
+        ))
     }
 }

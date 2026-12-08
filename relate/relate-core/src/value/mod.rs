@@ -1,3 +1,4 @@
+#[cfg(test)]
 use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::ControlFlow;
@@ -14,6 +15,7 @@ use crate::{NodeId, RelId};
 
 mod depth;
 mod json;
+pub(crate) mod map;
 mod ordering;
 mod point;
 mod pretty;
@@ -23,6 +25,7 @@ pub use depth::{
 };
 pub(crate) use depth::{descends, DEPTH_LIMIT_MARKER};
 pub use json::{pack_decoded_values, tagged_str, TaggedStr};
+pub use map::ValueMap;
 use point::point_display;
 pub use point::{point_component, point_to_string_text};
 pub use props::PropertyMap;
@@ -59,7 +62,7 @@ pub enum Value {
     Float(f64),
     String(Arc<str>),
     List(Arc<Vec<Value>>),
-    Map(Arc<BTreeMap<String, Value>>),
+    Map(Arc<ValueMap>),
     Node(Arc<Node>),
     Relationship(Arc<Relationship>),
     Path(Arc<Path>),
@@ -283,13 +286,27 @@ pub(crate) fn payload_logical_bytes(len: u64) -> u64 {
 }
 
 impl Value {
+    /// The one constructor for a map value: wraps `entries` (a
+    /// [`ValueMap`] or a `BTreeMap`) in its shared, fitted payload.
+    pub fn map(entries: impl Into<ValueMap>) -> Value {
+        Value::Map(Arc::new(entries.into()))
+    }
+
+    /// Construct a `Value::Vector`, checking the family/kind pairing and
+    /// per-coordinate invariant once. Returns `Err` for untrusted inputs
+    /// (such as durable storage decode) rather than panicking.
+    pub fn try_vector(
+        coord: VectorCoordKind,
+        coords: VectorCoords,
+    ) -> std::result::Result<Self, String> {
+        coords.invariant_violation(coord)?;
+        Ok(Value::Vector { coord, coords })
+    }
+
     /// The one way a `Vector` is built (ADR-0706) — the core twin of
-    /// `CypherValue::vector`, sharing the one invariant spelling
-    /// ([`VectorCoords::assert_conforms`]). No site constructs the
-    /// variant by hand.
+    /// `CypherValue::vector`. No site constructs the variant by hand.
     pub fn vector(coord: VectorCoordKind, coords: VectorCoords) -> Self {
-        coords.assert_conforms(coord);
-        Value::Vector { coord, coords }
+        Self::try_vector(coord, coords).unwrap_or_else(|message| panic!("{message}"))
     }
 
     /// Share one node across every row that clones this value.
@@ -793,7 +810,7 @@ fn guarded_container(
 /// (`relate::uuid_hyphenated`) stable.
 pub use relate_model::uuid::uuid_hyphenated;
 
-/// Parse an RFC-4122-shaped UUID string (case-insensitive, hyphens
+/// Parse an RFC-9562-shaped UUID string (case-insensitive, hyphens
 /// required, 8-4-4-4-12 groups) into its 128-bit value. `None` on any
 /// non-conforming input, mirroring Java's `UUID.fromString` strictness.
 /// Lives in the model crate (ADR-0747); re-exported for path stability.
@@ -803,6 +820,8 @@ pub use relate_model::uuid::uuid_parse;
 mod depth_tests;
 #[cfg(test)]
 mod expansion_tests;
+#[cfg(test)]
+mod json_tests;
 #[cfg(test)]
 mod point_tests;
 #[cfg(test)]

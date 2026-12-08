@@ -38,7 +38,10 @@ transaction's bookmark (`relate:<n>`, the engine's commit sequence,
 increasing per store; `None` if nothing was written); an auto-commit
 write's bookmark is `cursor.consume().bookmark`. Read-only access (multiple readers
 per database, no writes or checkpoints):
-`relate.connect(path, read_only=True)` — the store must exist.
+`relate.connect(path, read_only=True)` — the store must exist. Readers
+share a **directory** store with one writer; a `.rl` bundle admits one
+process at a time, so a reader beside a live writer fails
+`storage locked: <path>`.
 
 Preview opt-in (keyword-only, ADR-0719): `relate.connect(path,
 preview="ontology")` / `relate.Database(path, preview="ontology")` —
@@ -77,8 +80,11 @@ provably replaced with the correct empty survivor set via the chunk's
 derived per-column min/max zone, and — only when a memo was probed —
 `memo`: `{probes, hits, inserts, refused, bytes, disabled_count}`, the
 expression-memo counters, `kinds` on the root; and, each only when its
-operator ran, `vector_scan` — `{matrix, value_scan}`, which path served a
-vector search, so `value_scan: 1` means the packed matrix declined —
+operator ran, `vector_scan` — `{value_scan, companion}`, which path served a
+vector search, so `value_scan: 1` means the companion declined to the exact
+sweep and `companion: 1` the binary companion (on by default for a
+BINARY-quantized index; `RELATE_VECTOR_COMPANION=off` sends it back to the
+exact paths) —
 `expand_into` and `hash_join`) and the
 operator's remedy-bearing warnings. Reach for `summary.plan` when a query is slow:
 the `actual` numbers and the warnings name the operator to fix.
@@ -116,6 +122,18 @@ plus `namespace` / `query_type` / `bookmark` / `column_types` /
 Everything ergonomic lives on the DB-API side; see
 `references/native-api.md` for the comparison.
 
+## Classification without execution (ADR-0773)
+
+`conn.classify(statement, parameters=None)` plans a statement **as
+sent** — parameters bound, nothing executed — and returns a
+`ResultSummary` carrying the plan-derived `query_type`, the structured
+`plan` and the plan-time `notifications`: the access gate's classifier.
+`classify("PROFILE CREATE (n)")` answers `"w"` and creates nothing; a
+syntax error raises the same mapped exception text `execute` reports (the
+caller's own statement, no `EXPLAIN` prefix); classification never opens
+a transaction. The native twin is `relate.Database.classify(query,
+params=None)`, mirroring `execute`.
+
 ## Gotchas
 
 - `:memory:` vanishes on close — use a path for durable work.
@@ -137,7 +155,9 @@ Everything ergonomic lives on the DB-API side; see
   or an IANA zone name comes back as `relate.Temporal` — read `.text` (the
   engine's canonical ISO text, also `str()`), `.nanosecond`, `.zone_name`,
   `.offset_seconds`, or `.to_native()` for the lossy stdlib value. Nodes come
-  back as rich `Node` objects, not dicts.
+  back as rich `Node` objects, not dicts. A date or datetime with a year
+  outside 1..=9999 (e.g. `date('+10000-01-01')`) comes back as its canonical
+  ISO `str` (`"+10000-01-01"`), never a stdlib object.
 - Durations are always `relate.Duration` (`.months`, `.days`,
   `.seconds`, `.nanoseconds`; `str()` is the ISO text) — never a
   `timedelta`, so `PT36H != P1DT12H`. `.to_timedelta()` is the explicit

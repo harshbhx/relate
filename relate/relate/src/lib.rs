@@ -8,6 +8,7 @@ mod commit_timing;
 mod committed;
 mod connection;
 mod engines;
+mod execute_options;
 mod explain;
 mod follow;
 mod gate;
@@ -58,13 +59,14 @@ pub use relate_storage::{
 };
 
 pub use binding::{
-    binding_error_metadata, execute_wire, params_from_json, params_from_map, params_from_map_with,
-    params_from_value, plain_param_value, plan_wire_json, query_result_to_cypher_rows,
-    query_result_to_wire, query_stats_to_wire, run_script_wire, timing_stamp_ms,
-    INTERNAL_ERROR_KIND,
+    binding_error_metadata, classify_wire, execute_wire, params_from_json, params_from_map,
+    params_from_map_with, params_from_value, plain_param_value, plan_wire_json,
+    query_result_to_cypher_rows, query_result_to_wire, query_stats_to_wire, run_script_wire,
+    timing_stamp_ms, INTERNAL_ERROR_KIND,
 };
 pub use clone::CloneOptions;
 pub use connection::{AccessMode, Connection, Executed, ExecutionFailure, StreamEvent};
+pub use execute_options::execute_wire_with_options;
 pub use relate_core::deadline::{
     Limit as StatementLimit, TimeoutPolicy, DEFAULT_STATEMENT_TIMEOUT_SECS,
 };
@@ -91,7 +93,7 @@ pub use relate_core::{
     next_depth, parse_expression_memory_limit, parse_memory_limit, parse_positive_memory_limit,
     require_positive_memory_limit, uuid_hyphenated, uuid_parse, value_depth_exceeded,
     ArgumentFault, ArithmeticFailure, CapacityKind, Error, Node, Path, PropertyMap, Relationship,
-    Result, Temporal, Value, MAX_VALUE_DEPTH,
+    Result, Temporal, TruncationCondition, Value, ValueMap, MAX_VALUE_DEPTH,
 };
 pub use relate_core::{
     require_traversal_depth, traversal_depth_exceeded_message, MAX_TRAVERSAL_DEPTH,
@@ -110,10 +112,11 @@ pub use relate_error::{
     INTERNAL_ERROR_INFO, INTERNAL_MESSAGE,
 };
 pub use relate_executor::{
-    BatchFlow, CsvRemote, ExpandIntoCounters, FrontierCounters, FrontierDecline,
-    FrontierDeclineReason, FrontierRunDecline, InTxBatches, KernelRung, MemoCounters,
-    PatternEngine, PhaseTimes, Procedure, PullKind, QueryStats, RemoteFailure, StartReason,
-    StatementEffect, StoreReads, VectorScanCounters, WalkStart,
+    parse_load_csv_max_bytes, require_load_csv_max_bytes, BatchFlow, CsvRemote, ExpandIntoCounters,
+    FrontierCounters, FrontierDecline, FrontierDeclineReason, FrontierRunDecline, InTxBatches,
+    KernelRung, MemoCounters, PatternEngine, PhaseTimes, Procedure, PullKind, QueryStats,
+    RemoteFailure, StartReason, StatementEffect, StoreReads, VectorScanCounters, WalkStart,
+    DEFAULT_LOAD_CSV_MAX_BYTES, LOAD_CSV_MAX_BYTES_CEILING,
 };
 pub use typed_value::{typed_param_value, typed_response_value, TypedValueError};
 // Research-only (speed-of-light kernels), quarantined behind the
@@ -130,7 +133,8 @@ pub use relate_executor::HeapCensus;
 // The ADR-0463 default per-allocation expression cap, for the surfaces that
 // render or calibrate against it (`serve --help`, the budget fixtures).
 pub use open_config::{
-    durability_mode_from_setting, expression_limit_from_setting, reject_cypherlite_env,
+    durability_mode_from_setting, expression_limit_from_setting,
+    logical_graph_size_limit_from_setting, max_traversal_depth_from_setting, reject_cypherlite_env,
     workspace_limit_from_setting,
 };
 /// The inline fast path's panic guard, visible to the crate's own
@@ -156,8 +160,9 @@ pub use relate_executor::REARRIVAL_WORK_BUDGET;
 /// `relate_model::wire`, the one wire-encoding module every surface
 /// shares.
 pub use relate_model::wire::{
-    notification_to_neo4j_json, notification_to_wire_json, notifications_to_wire_json,
-    EstimateProvenance, Notification, NotificationCategory, NotificationKind, NotificationSeverity,
+    error_envelope, notification_to_neo4j_json, notification_to_wire_json,
+    notifications_to_wire_json, EstimateProvenance, Notification, NotificationCategory,
+    NotificationKind, NotificationSeverity,
 };
 pub use relate_planner::QueryType;
 // LABS-1120: the plan-cache outcome rides the result header — the one
@@ -414,8 +419,12 @@ pub struct OpenOptions {
     /// Existing directory allowed for local LOAD CSV (ADR-0081). `None` uses
     /// `RELATE_LOAD_CSV_DIR` or denies local files.
     pub load_csv_dir: Option<PathBuf>,
-    /// Maximum bytes read per CSV source. `None` defaults to 8 MiB; valid
-    /// overrides are 1 through 64 MiB. Does not enable file access by itself.
+    /// Maximum bytes read per CSV source (ADR-0081). `None` defaults to 8 MiB;
+    /// valid overrides are 1 through 64 MiB — an out-of-range `Some(n)` fails
+    /// the open naming the field, the sibling knobs' shape. `None` also reads
+    /// `RELATE_LOAD_CSV_MAX_BYTES` (the same SIZE grammar as the CLI flag) —
+    /// a bad value fails the open naming the variable. Does not enable file
+    /// access by itself.
     pub load_csv_max_bytes: Option<u64>,
     /// The `host:port` a serving surface advertises for this store
     /// (ADR-0729): the bound address of the Bolt or HTTP listener the
@@ -487,9 +496,19 @@ pub enum OpenMode {
 }
 
 impl OpenMode {
+    /// Storage-layer open mode: every read-only shape (frozen, follow,
+    /// ephemeral) constructs and loads through
+    /// `relate_storage::OpenMode::ReadOnly`.
+    pub(crate) fn storage_mode(self) -> relate_storage::OpenMode {
+        match self {
+            Self::Writable => relate_storage::OpenMode::OpenOrCreate,
+            Self::ReadOnly | Self::Follow | Self::Ephemeral => relate_storage::OpenMode::ReadOnly,
+        }
+    }
+
     /// Frozen reader, follower, or the ephemeral turn-into.
     pub fn is_read_only(self) -> bool {
-        !matches!(self, Self::Writable)
+        matches!(self.storage_mode(), relate_storage::OpenMode::ReadOnly)
     }
 
     /// WAL follower.

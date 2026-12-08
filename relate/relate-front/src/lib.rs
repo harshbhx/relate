@@ -23,7 +23,7 @@ use web_time::Instant;
 pub use lower::{
     lower_expr, lower_order, lower_statement, lower_statement_with_limits, lower_type_expr,
 };
-pub use validate::{is_known_function, KNOWN_FUNCTIONS};
+pub use validate::{is_known_function, KNOWN_FUNCTIONS, SYNTAX_FORM_FUNCTIONS};
 
 // `StatementPolicy` is reached through its home module, `validate`, so the
 // type has one public path rather than a second re-export alias (LABS-311).
@@ -156,6 +156,9 @@ fn resolve_and_lower(
     // an injected definition never trips the `local-callables` gate.
     compat_callables::inject(&mut stmt, store_has_procedure)?;
     local_callables::resolve(&mut stmt)?;
+    // The expansions grow the tree (an inlined call nests one `head([…])` per
+    // bound argument), so the depth guard runs again on what lowering sees.
+    crate::validate::validate_nesting_depth(&stmt).map_err(ast::tree::walker_error)?;
     let rewrite = rewrite_started.elapsed();
     let lower_started = Instant::now();
     let query = lower::lower_statement_with_options_and_policy(&stmt, options, policy, params)?;
@@ -344,5 +347,7 @@ pub fn parse_cypher(src: &str) -> Result<Query> {
     Ok(parse_and_lower_statement(src)?.query)
 }
 
+#[cfg(test)]
+mod located_tests;
 #[cfg(test)]
 mod tests;

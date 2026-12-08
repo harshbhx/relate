@@ -78,6 +78,90 @@ fn read_cypher_returns_the_rows_and_refuses_a_write() {
     );
 }
 
+/// The gate classifies the statement as sent (`Connection::classify`), so
+/// the preambles a wrapped `EXPLAIN` could never parse now classify: a
+/// PROFILEd read is served, a PROFILEd write is refused as the write it
+/// wraps (and never executes), and a caller-typed EXPLAIN classifies its
+/// inner statement.
+#[test]
+fn read_cypher_classifies_the_preamble_forms_as_sent() {
+    let outcome = run(
+        READ_CYPHER,
+        serde_json::json!({"statement": "PROFILE MATCH (n) RETURN n"}),
+    )
+    .unwrap();
+    let ToolOutcome::Query(outcome) = outcome else {
+        panic!("a PROFILEd read answers a query outcome");
+    };
+    assert_eq!(outcome.classified.header.query_type, QueryType::Read);
+
+    // PROFILE executes through normal dispatch when run; the gate only
+    // ever plans it, and refuses the write it wraps.
+    let (_db, mut conn) = store();
+    let mut tools = Tools::new(&mut conn, Limits::shipped());
+    assert_eq!(
+        tools
+            .call(
+                READ_CYPHER,
+                args!({"statement": "PROFILE CREATE (n:Profiled)"}),
+            )
+            .unwrap_err(),
+        ToolError::ReadOnly
+    );
+    let count = conn
+        .query("MATCH (n:Profiled) RETURN count(n) AS c")
+        .unwrap();
+    assert_eq!(count.rows[0][0], Value::Int(0), "the gate executed nothing");
+
+    // A caller-typed EXPLAIN (CYPHER-prefixed included) plans its inner
+    // statement — no doubled-preamble parse error.
+    for statement in [
+        "EXPLAIN MATCH (n) RETURN n",
+        "CYPHER 25 EXPLAIN MATCH (n) RETURN n",
+    ] {
+        let outcome = run(READ_CYPHER, serde_json::json!({"statement": statement}));
+        assert!(
+            matches!(outcome, Ok(ToolOutcome::Query(_))),
+            "{statement}: {outcome:?}"
+        );
+    }
+}
+
+/// A syntax error quotes the statement as sent — the caller's own echo and
+/// caret column, never the `EXPLAIN`-wrapped text the gate used to plan —
+/// identical to what a plain engine run of the same statement reports.
+#[test]
+fn read_cypher_reports_a_syntax_error_against_the_statement_as_sent() {
+    let (_db, mut conn) = store();
+    for (statement, caret) in [
+        ("MATCH (n RETURN n", format!("  {}^", " ".repeat(9))),
+        (
+            "CYPHER 25 MATCH (n RETURN n",
+            format!("  {}^", " ".repeat(19)),
+        ),
+    ] {
+        // The reference text first: a plain run of the same statement.
+        let ran = relate::client_message(&conn.query(statement).unwrap_err()).into_owned();
+        let error = Tools::new(&mut conn, Limits::shipped())
+            .call(READ_CYPHER, args!({"statement": statement}))
+            .map(|_| ())
+            .unwrap_err();
+        let ToolError::Engine { detail } = &error else {
+            panic!("a syntax error is the engine's own text: {error}");
+        };
+        assert_eq!(detail, &ran, "{statement}");
+        assert!(
+            detail.contains(statement),
+            "{statement} echoed as sent: {detail}"
+        );
+        assert!(!detail.contains("EXPLAIN"), "{statement}: {detail}");
+        assert!(
+            detail.lines().nth(2) == Some(caret.as_str()),
+            "{statement}: the caret sits at the caller's column: {detail}"
+        );
+    }
+}
+
 #[test]
 fn write_cypher_refuses_a_pure_read() {
     assert_eq!(
@@ -414,7 +498,7 @@ fn a_read_only_server_hides_and_rejects_the_writing_tool() {
 
 /// The tool results keep the product server's envelope contract: rows under
 /// `rows` with the engine's column types for a read, the counters under
-/// `stats` for a write.
+/// `stats` for a write; a write's `RETURN` rows ride `rows` beside them.
 #[test]
 fn the_tool_results_carry_the_canonical_envelope() {
     let server = server();
@@ -429,6 +513,8 @@ fn the_tool_results_carry_the_canonical_envelope() {
     .unwrap();
     let counters: Json = serde_json::from_str(&counters).unwrap();
     assert_eq!(counters["stats"]["nodes_created"], serde_json::json!(1));
+    assert_eq!(counters["rows"], serde_json::json!([]));
+    assert_eq!(counters["columns"], serde_json::json!([]));
 
     let rows = call_tool(
         &server,
@@ -597,4 +683,31 @@ fn a_bad_timeout_seconds_is_invalid_params() {
             "{error:?}"
         );
     }
+}
+
+/// A writing statement ending in `RETURN` answers its rows beside the
+/// mutation counters (ADR-0819), and the write is committed.
+#[test]
+fn write_cypher_returns_the_rows_of_a_returning_write_with_its_stats() {
+    let server = server();
+    let out = call_tool(
+        &server,
+        WRITE_CYPHER,
+        args!({"statement": "CREATE (n:X {k: 1}) RETURN n.k AS k"}),
+    )
+    .unwrap();
+    let out: Json = serde_json::from_str(&out).unwrap();
+    assert_eq!(out["columns"], serde_json::json!(["k"]));
+    assert_eq!(out["columnTypes"], serde_json::json!(["INTEGER"]));
+    assert_eq!(out["rows"], serde_json::json!([{"k": 1}]));
+    assert_eq!(out["stats"]["nodes_created"], serde_json::json!(1));
+
+    let read = call_tool(
+        &server,
+        READ_CYPHER,
+        args!({"statement": "MATCH (n:X) RETURN n.k AS k"}),
+    )
+    .unwrap();
+    let read: Json = serde_json::from_str(&read).unwrap();
+    assert_eq!(read["rows"], serde_json::json!([{"k": 1}]));
 }

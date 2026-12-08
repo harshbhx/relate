@@ -14,11 +14,14 @@ pub(crate) mod index;
 pub(crate) mod intersect;
 pub(crate) mod semi_mask;
 pub(crate) mod varlen;
+pub(crate) mod wcoj_entry;
 
 #[cfg(test)]
 mod cross_tests;
 #[cfg(test)]
 mod intersect_tests;
+#[cfg(test)]
+mod multi_match_wcoj_tests;
 #[cfg(test)]
 mod strategy_crossover_tests;
 #[cfg(test)]
@@ -430,6 +433,7 @@ pub(crate) fn try_hash_join_with_reduce<'a: 'r, 'r>(
             ctx.params,
             residual.conjuncts,
             &RelSeek::Decline,
+            None,
         ) {
             Some(crate::pattern_walk::Selection::Cheapest(k)) => (k, LadderArm::Cheapest(k)),
             _ => (0, LadderArm::Cheapest(0)),

@@ -1,9 +1,16 @@
 //! The front-end static argument checks for builtin calls: the literal
 //! argument types and value domains the statement text decides (`vector()`
-//! construction and similarity, `char_length()`, `nullif()`/`format()`
-//! arity, `replace()`'s limit, the temporal constructors' `(value, pattern)`
-//! form, quantifier/`allReduce()` list operands, path-selector counts, and
-//! `IN TRANSACTIONS` concurrency).
+//! construction and similarity, the statically-typed input table's
+//! literal half, `nullif()`/`format()` arity, `replace()`'s limit, the
+//! temporal constructors' `(value, pattern)` form, quantifier/`allReduce()`
+//! list operands, path-selector counts, and `IN TRANSACTIONS` concurrency).
+//!
+//! The statically-typed input table itself is judged by the one per-call
+//! rule ([`super::static_args::check_static_input_call`]): this module's
+//! battery pass calls it with the unbound environment — the literal (and
+//! plan-cache placeholder) half — and the clause-ordered scoped pass
+//! (`super::static_args`) adds the bindings-and-parameters half around
+//! it. Both halves' rejections are compile-time `SyntaxError`s.
 //!
 //! Neo4j performs these during semantic analysis and reports them as
 //! compile-time `SyntaxError`s: a literal of the wrong type — or a literal
@@ -14,24 +21,44 @@
 //! them. Every rejection here rides the front-end boundary, which reports the
 //! SyntaxError class.
 
-use relate_core::{builtin_arity, map_entity_mismatch_detail, LiteralValueKind, Value};
+use relate_core::{
+    builtin_arity, map_entity_mismatch_detail, LiteralValueKind, PreviewFeatures, Value,
+};
 use relate_error::{EngineError, ErrorKind};
 use relate_model::VectorCoordToken;
-use relate_parser::{Clause, Concurrency, Expr, FunctionCallExpr, PathCount, PathSelector};
+use relate_parser::{
+    Clause, Concurrency, Expr, ExprKind, FunctionCallExpr, PathCount, PathSelector,
+};
+use std::collections::BTreeMap;
 
-use crate::ast::tree::{unparen, walk_clause_list_tree_with_clauses, SubqueryDescent};
-
-use super::static_arithmetic::expr_is_bare_var;
-use super::static_literal::{
-    boolean_operand_check, non_numeric_leaf_class, reject_temporal_list_operand,
-    require_integer_argument, require_list_operand, require_static_type, static_int_value,
-    static_literal_type, static_string_value, LiteralRule, INTEGER_ONLY, INTEGER_OR_NULL,
-    LIST_OR_NULL, MAP_OR_NULL, STRING_OR_NULL,
+use crate::ast::stmt_ref::StmtRef;
+use crate::ast::tree::{
+    unparen, walk_clause_list_tree_with_clauses, walk_value_def_exprs, SubqueryDescent,
 };
 
-/// Apply this module's static argument checks to one statement node's
-/// clauses (the module contract above).
-pub fn validate_static_call_types(clauses: &[Clause]) -> Result<(), EngineError> {
+use super::boolean_position::boolean_operand_check;
+use super::static_arithmetic::expr_is_bare_var;
+use super::static_literal::{
+    at_node, non_numeric_leaf_class, reject_temporal_operand, require_integer_argument,
+    require_list_operand, require_static_type, static_int_value, static_literal_type,
+    static_string_value, string_type_mismatch, INTEGER_ONLY, INTEGER_OR_NULL, LIST_OR_NULL,
+    MAP_OR_NULL, STRING_OR_NULL,
+};
+
+/// Apply this module's static argument checks to one statement node: the
+/// VALUE-definition binding expressions and the node's clauses — the
+/// pairing the per-statement battery reads once, here, never as two
+/// call-site halves whose order is policy the battery owns.
+pub fn validate_static_call_types(
+    stmt: StmtRef<'_>,
+    preview: PreviewFeatures,
+) -> Result<(), EngineError> {
+    // The VALUE-definition expressions first (the historical battery
+    // order): the node's span is the position of a call rule that names
+    // no operand (ADR-0800), the same contract the clause walk keeps.
+    walk_value_def_exprs(stmt.all_value_defs(), &mut |e| {
+        at_node(e, check_static_call(e, preview))
+    })?;
     // Every expression of this node's clause shapes (the page stages
     // included) and the two clause-shaped checks (path selectors, `IN
     // TRANSACTIONS` concurrency) — one walk, one traversal. Nested
@@ -39,9 +66,11 @@ pub fn validate_static_call_types(clauses: &[Clause]) -> Result<(), EngineError>
     // visits each as its own node, so entering them would re-check every
     // body once per ancestor.
     walk_clause_list_tree_with_clauses(
-        clauses,
+        stmt.clauses(),
         SubqueryDescent::Opaque,
-        &mut check_static_call,
+        // The node's span is the position of a call rule that names no
+        // operand (ADR-0800).
+        &mut |e| at_node(e, check_static_call(e, preview)),
         &mut check_clause_static_call,
     )
 }
@@ -108,11 +137,11 @@ fn check_concurrency(concurrency: &Concurrency) -> Result<(), EngineError> {
 }
 
 /// The per-node visitor for [`validate_static_call_types`].
-fn check_static_call(e: &Expr) -> Result<(), EngineError> {
-    match e {
-        Expr::FunctionCall(fc) => check_static_function_call(fc),
-        Expr::Quantifier(q) => require_list_operand(&q.list, "quantifier needs a list"),
-        Expr::AllReduce(r) => check_all_reduce(r),
+fn check_static_call(e: &Expr, preview: PreviewFeatures) -> Result<(), EngineError> {
+    match &e.kind {
+        ExprKind::FunctionCall(fc) => check_static_function_call(fc),
+        ExprKind::Quantifier(q) => require_list_operand(&q.list, "quantifier needs a list"),
+        ExprKind::AllReduce(r) => check_all_reduce(r, preview),
         _ => Ok(()),
     }
 }
@@ -120,12 +149,25 @@ fn check_static_call(e: &Expr) -> Result<(), EngineError> {
 fn check_static_function_call(fc: &FunctionCallExpr) -> Result<(), EngineError> {
     let name = fc.name.with_str(str::to_ascii_lowercase);
     check_builtin_arity(&name, &fc.args)?;
+    // The statically-typed input table's env-less half: the literal the
+    // argument itself spells, and the plan-cache placeholder standing for
+    // one — no bindings, no parameters (the empty map), no shadowed
+    // binder names (the battery holds no scope a binder could shadow).
+    // The clause-ordered pass (`static_args`) re-judges every call with
+    // the bindings, parameters and shadows around it — the battery runs
+    // first, so a rejection here is already the pass's own first error.
+    super::static_args::check_static_input_call(
+        &name,
+        &fc.args,
+        &Default::default(),
+        &BTreeMap::new(),
+        &Default::default(),
+    )?;
     match name.as_str() {
         "vector" => check_vector_call(&fc.args),
         "vector.similarity.cosine" | "vector.similarity.euclidean" => {
             check_vector_similarity_call(&fc.args, &name)
         }
-        "char_length" | "character_length" => check_string_argument(&fc.args, &format!("{name}()")),
         "properties" => check_properties_argument(&fc.args),
         "keys" => check_keys_argument(&fc.args),
         "replace" => check_replace_limit(&fc.args),
@@ -150,7 +192,7 @@ fn check_vector_similarity_call(args: &[Expr], name: &str) -> Result<(), EngineE
 /// `properties(x)` requires a node, relationship or map; a statically known
 /// literal of another kind is the compile-time rejection (Graph9 5-7).
 fn check_properties_argument(args: &[Expr]) -> Result<(), EngineError> {
-    check_map_like_argument(args, |ty| {
+    check_sole_argument(args, MAP_OR_NULL, |ty| {
         format!(
             "properties() requires a node, relationship, or map, got {}",
             ty.camel_name()
@@ -165,21 +207,25 @@ fn check_properties_argument(args: &[Expr]) -> Result<(), EngineError> {
 /// runtime-typed operand stays runtime-decided — the executor's runtime
 /// arm refuses that one per row with the same sentence.
 fn check_keys_argument(args: &[Expr]) -> Result<(), EngineError> {
-    check_map_like_argument(args, |ty| map_entity_mismatch_detail(ty.camel_name()))
+    check_sole_argument(args, MAP_OR_NULL, |ty| {
+        map_entity_mismatch_detail(ty.camel_name())
+    })
 }
 
-/// The one map-like-operand gate `properties()` and `keys()` share: the
-/// single-argument shape check (every other arity defers to the runtime
-/// arity rule), statically gated against the map-or-null family — each
-/// caller supplies only its authored mismatch `detail`.
-fn check_map_like_argument(
+/// The one single-operand gate the one-argument builtins share — the
+/// map-like operand of `properties()` and `keys()`, the statically-typed
+/// STRING inputs: only the one-argument shape is judged (every other count
+/// defers to the arity rule), statically gated against the caller's
+/// `allowed` family, with the caller's authored mismatch `detail`.
+fn check_sole_argument(
     args: &[Expr],
+    allowed: &[LiteralValueKind],
     detail: impl FnOnce(&LiteralValueKind) -> String,
 ) -> Result<(), EngineError> {
     let [arg] = args else {
         return Ok(());
     };
-    require_static_type(arg, MAP_OR_NULL, detail)
+    require_static_type(arg, allowed, detail)
 }
 
 /// The cross-layer arity contract `relate-core` owns for `name`: a call with
@@ -283,7 +329,7 @@ fn require_vector_operand(arg: &Expr, what: &str) -> Result<(), EngineError> {
     })?;
     // The temporal-constructor half of the list rule, the shared helper —
     // the vector position's own authored sentence.
-    reject_temporal_list_operand(arg, || {
+    reject_temporal_operand(arg, |_| {
         "Type mismatch: expected Vector, List<Float>, List<Integer> or List<Number> \
          but was a temporal value"
             .to_string()
@@ -294,7 +340,7 @@ fn require_vector_operand(arg: &Expr, what: &str) -> Result<(), EngineError> {
 /// non-null type (BOOLEAN, STRING, a nested LIST, MAP, …). Unknown element
 /// types (a variable, a property read) stay with the runtime.
 fn require_numeric_list_elements(expr: &Expr, what: &str) -> Result<(), EngineError> {
-    if let Expr::List(items) = unparen(expr) {
+    if let ExprKind::List(items) = &unparen(expr).kind {
         for item in items {
             if let Some(ty) = static_literal_type(item) {
                 if non_numeric_leaf_class(ty) {
@@ -307,15 +353,6 @@ fn require_numeric_list_elements(expr: &Expr, what: &str) -> Result<(), EngineEr
         }
     }
     Ok(())
-}
-
-fn check_string_argument(args: &[Expr], what: &str) -> Result<(), EngineError> {
-    let Some(arg) = args.first() else {
-        return Ok(());
-    };
-    require_static_type(arg, STRING_OR_NULL, |ty| {
-        format!("{what} needs a string but was {}", ty.name())
-    })
 }
 
 /// `replace(source, search, replace [, limit])`: a statically
@@ -351,16 +388,17 @@ fn check_temporal_call(args: &[Expr]) -> Result<(), EngineError> {
     let Some(pattern) = args.get(1) else {
         return Ok(());
     };
-    require_static_type(pattern, STRING_OR_NULL, |ty| {
-        format!("Type mismatch: expected String but was {}", ty.name())
-    })
+    require_static_type(pattern, STRING_OR_NULL, string_type_mismatch)
 }
 
 /// `allReduce(acc = <init>, x IN <list> | <expr>, <predicate>)`: a static
 /// non-list source or statically non-boolean predicate is a compile-time type
 /// error. The predicate may be the accumulator itself, whose static type is
 /// the init expression.
-fn check_all_reduce(r: &relate_parser::AllReduceExpr) -> Result<(), EngineError> {
+fn check_all_reduce(
+    r: &relate_parser::AllReduceExpr,
+    preview: PreviewFeatures,
+) -> Result<(), EngineError> {
     require_list_operand(&r.list_expr, "allReduce() needs a list")?;
     // A predicate that is the accumulator itself has the init expression's
     // static type: resolve the effective predicate once.
@@ -376,7 +414,7 @@ fn check_all_reduce(r: &relate_parser::AllReduceExpr) -> Result<(), EngineError>
     // share it) and ADR-0715's shared coercion sentence for the list
     // rule — one sentence per rule across every boolean position, no
     // arm-by-arm restatement.
-    boolean_operand_check(effective_predicate).reject(LiteralRule::Reject, |_| {
+    boolean_operand_check(effective_predicate, preview).reject(|_| {
         EngineError::semantic(
             ErrorKind::InvalidArgumentType,
             "allReduce() predicate must be boolean".to_string(),
@@ -397,7 +435,7 @@ mod tests {
 
     fn parse_and_check_static_calls(query: &str) -> Result<(), EngineError> {
         let stmt = relate_parser::parse(query).expect("parse");
-        validate_static_call_types(&stmt.clauses)
+        validate_static_call_types(StmtRef::Real(&stmt), PreviewFeatures::none())
     }
 
     fn assert_rejected(queries: &[&str]) {
@@ -492,34 +530,180 @@ mod tests {
         ]);
     }
 
-    /// The shared contract carries a bare detail; the typed channel adds the
-    /// `InvalidNumberOfArguments` token exactly once. Both alias spellings
-    /// render the one text.
+    /// The shared contract carries a bare detail; the typed channel adds
+    /// the `InvalidNumberOfArguments` token exactly once. Both alias
+    /// spellings render the one text — the reference's direction-split
+    /// sentences (live 2026.10.2, probed 2026-12-05: the canonical
+    /// spelling however the user spelled the name, `nullIf`'s CamelCase
+    /// included).
     #[test]
-    fn char_length_arity_rejection_renders_one_class_token() {
-        for query in [
-            "RETURN char_length() AS x",
-            "RETURN character_length('a', 'b') AS x",
+    fn char_length_and_nullif_arity_rejections_render_the_directed_sentences() {
+        for (query, sentence) in [
+            (
+                "RETURN char_length() AS x",
+                "Insufficient parameters for function 'character_length'",
+            ),
+            (
+                "RETURN character_length('a', 'b') AS x",
+                "Too many parameters for function 'character_length'",
+            ),
+            (
+                "RETURN nullIf() AS x",
+                "Insufficient parameters for function 'nullIf'",
+            ),
+            (
+                "RETURN NULLIF(1) AS x",
+                "Insufficient parameters for function 'nullIf'",
+            ),
+            (
+                "RETURN nullif(1, 2, 3) AS x",
+                "Too many parameters for function 'nullIf'",
+            ),
         ] {
             let err = parse_and_check_static_calls(query).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidNumberOfArguments, "{query}");
             assert_eq!(
                 err.to_string(),
-                "InvalidNumberOfArguments: function requires one argument",
+                format!("InvalidNumberOfArguments: {sentence}"),
                 "{query}"
             );
         }
     }
 
-    /// The rejection names the spelling the call was made with.
+    /// `keys()`'s wrong-count call is the compile-time arity rejection
+    /// — the reference server's own direction-split sentences (live
+    /// 2026.10.2, probed 2026-12-04 in both dialect modes: too few is
+    /// `Insufficient parameters…`, too many is `Too many parameters…`)
+    /// — and it wins ahead of the boolean-position coercion the call's
+    /// list return would raise: the call-argument rules run before the
+    /// operator rules, and the arity guard declines the boolean
+    /// policy's own answer for the call.
     #[test]
-    fn string_argument_rejection_names_the_called_spelling() {
-        for (query, spelling) in [
-            ("RETURN char_length(42)", "char_length()"),
-            ("RETURN character_length(42)", "character_length()"),
+    fn keys_wrong_count_is_the_arity_rejection_ahead_of_any_coercion() {
+        for (query, sentence) in [
+            (
+                "RETURN keys() AS x",
+                "Insufficient parameters for function 'keys'",
+            ),
+            (
+                "RETURN keys(1, 2) AS x",
+                "Too many parameters for function 'keys'",
+            ),
         ] {
             let err = parse_and_check_static_calls(query).unwrap_err();
-            assert!(err.to_string().contains(spelling), "{query}: {err}");
+            assert_eq!(err.kind(), ErrorKind::InvalidNumberOfArguments, "{query}");
+            assert_eq!(
+                err.to_string(),
+                format!("InvalidNumberOfArguments: {sentence}"),
+                "{query}"
+            );
+        }
+        // The boolean-position battery's own pass admits the call — the
+        // arity guard declines its answer — so the call-argument rules'
+        // rejection (the first pass in the boundary's sequence) is the
+        // one that reaches the user; the engine-level pin
+        // (`a_malformed_call_answers_its_own_rejection_first`) covers
+        // the sequence end to end.
+        assert!(super::super::static_types::parse_and_check_static_ops(
+            "MATCH (n) WHERE keys() RETURN n"
+        )
+        .is_ok());
+    }
+
+    /// The statically-typed input table's literal half — the
+    /// case-conversion family and `char_length()` — rejects a
+    /// statically-known non-string argument with live's sentence
+    /// (2026.10.2: `Type mismatch: expected String but was Integer`, the
+    /// CamelCase kind name, whatever the called spelling), under the
+    /// InvalidArgumentType class the front boundary reports as a
+    /// SyntaxError. The table's other families (trim, split, the numeric
+    /// and entity slots, …) carry the same rule through the one shared
+    /// per-call check; their pins live in `static_args`' tests.
+    #[test]
+    fn static_string_inputs_reject_a_statically_non_string_argument() {
+        for (query, kind) in [
+            ("RETURN char_length(42) AS v", "Integer"),
+            // A list literal renders its uniform element kind (live:
+            // `… but was List<Integer>`).
+            ("RETURN character_length([1]) AS v", "List<Integer>"),
+            ("RETURN toUpper(1) AS v", "Integer"),
+            ("RETURN toUpper(true) AS v", "Boolean"),
+            ("RETURN toUpper(1.5) AS v", "Float"),
+            ("RETURN toUpper(['a']) AS v", "List<String>"),
+            ("RETURN toUpper({a: 1}) AS v", "Map"),
+            ("RETURN toLower(['ABC']) AS v", "List<String>"),
+            ("RETURN UPPER(1) AS v", "Integer"),
+            ("RETURN LOWER(true) AS v", "Boolean"),
+            ("RETURN upper([1, 2, 3]) AS v", "List<Integer>"),
+            ("RETURN lower({a: 1}) AS v", "Map"),
+            // Decided constant expressions, not only literals.
+            ("RETURN toLower(1 + 2) AS v", "Integer"),
+            ("RETURN toUpper(1 / 0) AS v", "Integer"),
+            ("RETURN toUpper(-1.5) AS v", "Float"),
+            ("RETURN toUpper(1 = 1) AS v", "Boolean"),
+            ("RETURN toUpper(NOT true) AS v", "Boolean"),
+            // Every position the clause walk reaches: an empty MATCH, a
+            // never-taken branch, a short-circuited operand, a SET value.
+            ("MATCH (n:Nope) RETURN toUpper(1) AS v", "Integer"),
+            ("RETURN CASE WHEN false THEN toUpper(1) END AS v", "Integer"),
+            ("RETURN false AND toUpper(1) = 'X' AS v", "Integer"),
+            ("MATCH (n:Nope) SET n.p = toLower(true)", "Boolean"),
+        ] {
+            let err = parse_and_check_static_calls(query)
+                .expect_err(&format!("`{query}` must be rejected at compile time"));
+            assert_eq!(err.kind(), ErrorKind::InvalidArgumentType, "{query}");
+            assert_eq!(
+                err.to_string(),
+                format!("InvalidArgumentType: Type mismatch: expected String but was {kind}"),
+                "{query}"
+            );
+        }
+    }
+
+    /// What stays green in the battery's env-less half: a STRING or NULL
+    /// argument, every argument whose type this pass cannot decide — a
+    /// property read, an unbound parameter, a call whose declared return
+    /// no table carries, a `+` with a null operand — and every other
+    /// argument count. The clause-ordered pass (`static_args`) owns the
+    /// verdicts that need the surrounding scope: a variable carrying a
+    /// statically-known kind, a bound parameter, an entity.
+    #[test]
+    fn static_string_inputs_keep_strings_null_runtime_typed_values_and_other_counts() {
+        assert_accepted(&[
+            "RETURN toUpper('a') AS v",
+            "RETURN toLower(null) AS v",
+            "RETURN UPPER('a' + 1) AS v",
+            "RETURN toUpper($p) AS v",
+            "MATCH (n) RETURN toLower(n.name) AS v",
+            "WITH 1 AS x RETURN toUpper(x) AS v",
+            "RETURN toUpper(toString(1)) AS v",
+            "RETURN toUpper(null + 1) AS v",
+            "RETURN toUpper(1, 2) AS v",
+            "RETURN toUpper() AS v",
+        ]);
+    }
+
+    /// The temporal pattern and the `=~` operand (the operator pass's
+    /// site) render the same STRING mismatch sentence the builtin inputs
+    /// do (live: `… but was Integer`), each under its own class.
+    #[test]
+    fn every_string_operand_site_renders_the_one_mismatch_sentence() {
+        type Pass = fn(&str) -> Result<(), EngineError>;
+        let operator_pass: Pass = super::super::static_types::parse_and_check_static_ops;
+        for (query, pass) in [
+            (
+                "RETURN date('2020-01-01', 42) AS x",
+                parse_and_check_static_calls as Pass,
+            ),
+            ("RETURN toUpper(42) AS x", parse_and_check_static_calls),
+            ("WITH 'a' AS a WHERE a =~ 13 RETURN a", operator_pass),
+        ] {
+            let err = pass(query).unwrap_err();
+            assert!(
+                err.to_string()
+                    .ends_with("Type mismatch: expected String but was Integer"),
+                "{query}: {err}"
+            );
         }
     }
 
@@ -557,9 +741,9 @@ mod tests {
     /// The boolean-position rules at the `allReduce()` predicate: one
     /// row per rule, the rejection and its own sentence asserted
     /// together — the literal and temporal operand-mismatch rules this
-    /// position's own sentence, the list rule ADR-0715's shared
-    /// coercion sentence. One sentence per rule across every boolean
-    /// position, and no query executed twice.
+    /// position's own sentence, the list rule its one coercion
+    /// sentence. One sentence per rule across every boolean position,
+    /// and no query executed twice.
     #[test]
     fn all_reduce_predicate_shapes_reject_with_their_rules_sentences() {
         for (query, sentence) in [
@@ -571,10 +755,11 @@ mod tests {
             ),
             // ADR-0715's builtin rule reaches this position too: a
             // list-returning call as the predicate is the same knowable
-            // violation, under the shared coercion sentence.
+            // violation, under the list rule's one sentence (live
+            // 2026.10.2: the call arm answers the comprehension arm's).
             (
                 "RETURN allReduce(acc = true, x IN [1, 2] | acc, tail([1])) AS result",
-                "Cannot coerce LIST to BOOLEAN",
+                "Coercion of list to boolean is not allowed. Please use `NOT isEmpty(...)` instead.",
             ),
             // The temporal constructor's declared result domain is never
             // a boolean either — the third rule, back at this position's
@@ -582,6 +767,18 @@ mod tests {
             (
                 "RETURN allReduce(acc = 0, x IN [1, 2] | acc + x, date('2024-01-01')) AS result",
                 "allReduce() predicate must be boolean",
+            ),
+            // The family's non-constructor half reads the same position
+            // (REL8-2761): a clock spelling as the predicate.
+            (
+                "RETURN allReduce(acc = 0, x IN [1, 2] | acc + x, date.realtime()) AS result",
+                "allReduce() predicate must be boolean",
+            ),
+            // A list comprehension as the predicate: the comprehension
+            // rule's own coercion sentence, at this boolean position too.
+            (
+                "RETURN allReduce(acc = 0, x IN [1, 2] | acc + x, [y IN [1] | y]) AS result",
+                "Coercion of list to boolean is not allowed. Please use `NOT isEmpty(...)` instead.",
             ),
         ] {
             let err = parse_and_check_static_calls(query)

@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use relate_core::{Error, Result, Value};
-use relate_ir::{BinaryOp, Expr, MapProjectionItem};
+use relate_ir::{BinaryOp, Expr};
 use relate_names::SmallName;
 
 use crate::ctx::EvalCtx;
@@ -25,6 +25,7 @@ use crate::row::{row_bound, Row};
 mod aggregate;
 mod arithmetic;
 pub(crate) mod bytecode;
+mod closed;
 mod collection;
 mod comprehension;
 mod expr;
@@ -33,6 +34,8 @@ mod fold;
 mod function;
 mod items;
 mod labels;
+mod map_projection;
+mod map_source;
 mod membership_index;
 mod numeric;
 mod path_value;
@@ -45,12 +48,16 @@ mod temporal;
 #[cfg(test)]
 mod tests;
 mod typematch;
+mod value_scope;
 mod vector;
 
+pub(crate) use value_scope::ValueScope;
+
 pub(crate) use aggregate::{
-    fold_aggregate, needs_numbers, rewrite_horizontal_aggregates, FoldInput, Percentile,
+    fold_aggregate, needs_numbers, rewrite_horizontal_aggregates, Aggregate, FoldInput, Percentile,
     PercentileSample, StreamFold, SumAcc,
 };
+pub(crate) use closed::ClosedSlot;
 pub(crate) use fold::{extreme_offer, fold_extreme, fold_quantifier, Extreme};
 pub(crate) use items::{into_items, iterated, open_source, Elements};
 pub(crate) use labels::{
@@ -69,7 +76,7 @@ pub(crate) use expr::{
     binary, binary_pure, cmp_bool, eval_case_with, in_op, in_rhs, is_membership_scalar,
     ordering_operator, unary, OrderingSide,
 };
-use expr::{eval_case, prop, reject_deleted_access, slice, subscript};
+use expr::{case_operand_value, eval_case, prop, slice, subscript};
 /// Whether every variable `expr` reads is in `allowed`.
 pub(crate) fn expr_within(expr: &Expr, allowed: &HashSet<String>) -> bool {
     all_vars_satisfy(expr, |name| allowed.contains(name))
@@ -150,14 +157,15 @@ pub(crate) fn eval_row_invariant(
     eval(graph, &Row::new(), expr, params).map(Some)
 }
 
+pub(crate) use function::check_call_arity;
+use function::function;
 pub(crate) use function::is_row_unstable_node;
-use function::{entity_backing_map, function};
 pub(crate) use predicates::plain_where_holds;
 #[cfg(test)]
 pub(crate) use predicates::take_candidate_passes;
 pub(crate) use predicates::{
     candidate_passes, filter_rows_where, filter_rows_where_clause, inline_predicates_ok,
-    predicate_holds, where_clause_holds,
+    optional_gate, predicate_holds, where_clause_holds,
 };
 use quantifier::{eval_all_reduce, eval_quantifier, eval_reduce};
 pub(crate) use quantifier::{AllReduceFold, AllReduceStep};
@@ -509,9 +517,13 @@ pub fn eval(
             "count(*) only valid in aggregation",
         )),
         Expr::Case {
+            operand,
             when_then,
             else_expr,
-        } => eval_case(graph, row, params, when_then, else_expr),
+        } => eval_case(graph, row, params, operand.as_deref(), when_then, else_expr),
+        // The once-evaluated simple-CASE operand, parked in a hidden column
+        // of the row the arm predicates run against (`eval_case_with`).
+        Expr::CaseOperand => case_operand_value(graph, row),
         Expr::Subscript { expr, index } => {
             // The container is evaluated before the index (the pre-by-reference
             // order, so error precedence is unchanged), and a variable
@@ -621,7 +633,7 @@ pub fn eval(
             let r = eval(graph, row, right, params)?;
             Ok(temporal::chrono_compare(*op, &l, &r, *negated))
         }
-        Expr::MapProjection { expr, items } => eval_map_projection(ctx, expr, items),
+        Expr::MapProjection { expr, items } => map_projection::evaluate(ctx, expr, items),
         Expr::PathConstruct { elements } => path_value::construct(
             graph,
             elements
@@ -646,76 +658,4 @@ pub fn eval(
             crate::exec::eval_collect_query(graph, row, params, query, path_shadow.as_ref())
         }
     }
-}
-
-/// A map projection `n { .k, v: expr, name, .* }`: evaluate the target,
-/// then build the output map item by item. A null target is null (CIP-284),
-/// a deleted entity is rejected once for the whole projection, and an
-/// `.*` reads a bound entity's properties from its store entry (CIP-257)
-/// — the same policies the per-item reads apply, stated here once so the
-/// projection answers as one unit.
-fn eval_map_projection(
-    ctx: EvalCtx<'_>,
-    expr: &Expr,
-    items: &[MapProjectionItem],
-) -> Result<Value> {
-    let EvalCtx { graph, row, params } = ctx;
-    let target = eval(graph, row, expr, params)?;
-    // A map projection over a null entity is null (CIP-284): the
-    // projection has no properties to project, and returning the
-    // `meta`-only map instead made `collect(n {.*, meta: …})` over
-    // an `OPTIONAL MATCH` miss collect a row instead of nothing.
-    if target.is_null() {
-        return Ok(Value::Null);
-    }
-    // The whole-projection admission: `n{.*}` and a `{k: v}`-only
-    // projection read no property off the target, so without this call they
-    // would silently project `{}` while `n.p` raises DeletedEntityAccess
-    // (one projection, two answers). The `Property` arm's read goes through
-    // `prop`, which applies the same policy idempotently.
-    reject_deleted_access(graph, &target)?;
-    // The projection's output is a runtime value map: its keys are
-    // the value domain (String), rendered once per entry here.
-    let mut map: BTreeMap<String, Value> = BTreeMap::new();
-    for item in items {
-        match item {
-            MapProjectionItem::KeyValue { key, value } => {
-                map.insert(key.to_string(), eval(graph, row, value, params)?);
-            }
-            MapProjectionItem::Property { key } => {
-                let value = prop(graph, &target, &relate_names::unresolved(key.clone()))?;
-                map.insert(key.to_string(), value);
-            }
-            MapProjectionItem::Variable { name } => {
-                // ADR-0335: same policy as `Expr::Variable` — an
-                // unbound name is a typed error, never `null`.
-                let value = row
-                    .get_name(name)
-                    .cloned()
-                    .ok_or_else(|| name.with_str(Error::undefined_variable))?;
-                map.insert(name.to_string(), value);
-            }
-            MapProjectionItem::AllProperties => match &target {
-                Value::Map(properties) => {
-                    map.extend(properties.iter().map(|(k, v)| (k.clone(), v.clone())))
-                }
-                // A bound entity carries its labels but not its
-                // properties: the store entry is the read's source
-                // (CIP-257) — the one store-backed resolver
-                // `properties()` and `keys()` ride (the caller's
-                // earlier deleted-entity rejection is idempotent
-                // with the resolver's own).
-                value @ (Value::Node(_) | Value::Relationship(_)) => {
-                    let properties = entity_backing_map(graph, value, "`{.*}` map projection")?;
-                    map.extend(
-                        properties
-                            .iter()
-                            .map(|(key, value)| (key.clone(), value.clone())),
-                    );
-                }
-                _ => {}
-            },
-        }
-    }
-    Value::checked_map(map)
 }

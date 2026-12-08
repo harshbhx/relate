@@ -8,7 +8,7 @@
 //! of a depth one.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::{Node, PropertyMap, Relationship, Value};
@@ -89,7 +89,7 @@ pub(super) fn payload_key<T: ?Sized>(payload: &Arc<T>) -> PayloadKey {
 /// stays O(distinct payloads), never O(expanded edges).
 enum Children<'a> {
     Values(std::slice::Iter<'a, Value>),
-    MapValues(std::collections::btree_map::Values<'a, String, Value>),
+    MapValues(super::map::Values<'a>),
     PropValues(PropValues<'a>),
     Path {
         nodes: std::slice::Iter<'a, Node>,
@@ -521,15 +521,32 @@ impl Value {
             values.iter().all(|v| v.depth_within(child_depth)),
             "checked_list_with_depth: an element is deeper than the claimed child_depth"
         );
-        Self::check_known_depth(child_level(child_depth))?;
+        Self::checked_list_at_level(values, child_level(child_depth))
+    }
+
+    /// **Evaluator-internal O(1) seam** (REL8-2699): build a list whose own
+    /// container level `depth` the caller derived from already-measured
+    /// parts (the running accumulator's tracked level and the appended
+    /// operand's), so growing a list one element at a time never re-walks
+    /// it. `depth` is the result's *own* container level — unlike
+    /// [`Value::checked_list_with_depth`], which takes the *child* depth and
+    /// delegates here. No debug walk of `values`: that walk is the O(n) the
+    /// seam exists to avoid.
+    ///
+    /// Invariant: callers derive `depth` from measured parts; the reduce
+    /// fold's append path (`append_acc_once` in the executor's
+    /// `eval/quantifier.rs`) is the one non-delegating caller.
+    #[doc(hidden)]
+    pub fn checked_list_at_level(values: Vec<Value>, depth: u32) -> crate::Result<Value> {
+        Self::check_known_depth(depth)?;
         Ok(Value::List(values.into()))
     }
 
     /// Build a map value, rejecting one that would nest deeper than
     /// [`MAX_VALUE_DEPTH`] (ADR-0462). The one constructor for a map the
     /// evaluator builds from dynamic expression results.
-    pub fn checked_map(values: BTreeMap<String, Value>) -> crate::Result<Value> {
-        let value = Value::Map(values.into());
+    pub fn checked_map(values: impl Into<super::ValueMap>) -> crate::Result<Value> {
+        let value = Value::map(values);
         value.check_depth()?;
         Ok(value)
     }

@@ -19,7 +19,7 @@ use count_state::{CountDelta, CountStats};
 // The count-only reader's probe shape (LABS-370 round 3, F-1-5): re-exported
 // for the recognizer in `exec` — the window itself lives on `Graph`.
 pub(crate) use count_state::{CountProbe, LabelSetCount};
-pub(crate) use homogeneity::HomogeneityProof;
+pub(crate) use homogeneity::{EndpointLabelFilter, HomogeneityProof};
 
 /// A live entity addressed by kind: an id alone does not say whether it names
 /// a node or a relationship, so every kind-dependent decision takes this pair
@@ -37,11 +37,15 @@ mod access;
 pub(crate) use access::{NodeScanRange, DEFAULT_SCAN_CHUNK};
 mod accounting;
 #[cfg(any(test, feature = "test-hooks"))]
-mod build_counter;
+pub(crate) mod build_counter;
 #[cfg(test)]
 pub(crate) use build_counter::BuildCounter;
 mod engine_api;
 
+mod adj_guards;
+pub(crate) use adj_guards::{
+    AdjReadGuards, LabelRequest, MorselReadGuards, NodeReadGuard, RelReadGuard,
+};
 mod adjacency;
 mod apply_redo;
 mod homogeneity;
@@ -53,18 +57,22 @@ pub(crate) mod census;
 mod chain;
 mod conflict;
 pub(crate) mod constraint_keys;
+mod contains_memo;
 mod count_state;
 mod declared;
 mod degree_stats;
 mod degree_stats_estimate;
 mod degree_stats_incident;
 mod derived_migration;
+mod dirty_span;
 mod entity_mutation;
+mod fulltext_corpus_cache;
 mod id_vec;
 mod index;
 mod index_lookup;
 mod index_postings;
 mod key_stats;
+mod two_hop_stats;
 pub(crate) use key_stats::{
     heavy_count as key_heavy_count, is_admitted as key_value_admitted, PublishedKeyStats,
 };
@@ -109,13 +117,17 @@ mod theater;
 mod token_changes;
 pub use token_changes::AppliedTokenChanges;
 mod unposted;
-mod vector_matrix;
+mod vector_companion;
+pub(crate) use vector_companion::Companion as VectorCompanion;
+mod vector_dirty;
 
+use contains_memo::ContainsMemo;
+#[cfg(test)]
+pub(crate) use contains_memo::CONTAINS_SAMPLE_BOUND;
 pub(crate) use declared::{spatial_holds, trigram_count, Extremum, RangeSeek, SpatialSeek};
 use declared::{GramIndex, PointIndex, RangeIndex};
-#[cfg(test)]
-pub(crate) use index::CONTAINS_SAMPLE_BOUND;
-use index::{ContainsMemo, Indexes};
+use fulltext_corpus_cache::FulltextWriteScope;
+use index::Indexes;
 // One canonical provenance type (LABS-643): defined beside the planner's
 // `PatternStats` contract that consumes it, re-exported so the executor's
 // construction sites and tests keep the one path.
@@ -128,11 +140,15 @@ pub use query_stats::QueryStats;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub use index::take_index_rebuilds;
-// The vector matrix's served-search count (ADR-0705), read by the facade's
+// The vector companion's served-search count (ADR-0424), read by the facade's
 // differential test.
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
-pub use vector_matrix::take_vector_matrix_serves;
+pub use vector_companion::take_vector_companion_serves;
+// The graph-level fulltext corpus cache's build and serve counts (ADR-0781).
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub use fulltext_corpus_cache::{take_fulltext_corpus_builds, take_fulltext_corpus_serves};
 // The adjacency side the `test-hooks` sealed-chunk seam is read by, so the
 // storage open tests can name the direction across the crate boundary.
 #[cfg(feature = "test-hooks")]
@@ -387,6 +403,9 @@ pub struct Graph {
     /// Estimate state the counting operator never reads — it stays
     /// beside the count bundle, not inside it.
     degree_histograms: Mutex<degree_stats::DegreeHistograms>,
+    /// Bounded exact two-hop (Markov-2) middle-node counts computed at
+    /// seal/compaction and wholesale rebuild (`two_hop_stats.rs`).
+    two_hop_stats: Mutex<two_hop_stats::TwoHopTable>,
     /// ADR-0439: the maintained, single-version per-constraint committed
     /// tuple map (`unique`/`key` constraints, node and relationship). Unlike
     /// the lazily built postings in [`Indexes`], this map is eagerly current;
@@ -458,6 +477,7 @@ impl Default for Graph {
             sealed_in: SealedArena::default(),
             count_stats: Mutex::new(CountStats::default()),
             degree_histograms: Mutex::new(degree_stats::DegreeHistograms::default()),
+            two_hop_stats: Mutex::new(two_hop_stats::TwoHopTable::default()),
             constraint_keys: Mutex::new(ConstraintKeyIndex::default()),
             interner,
             catalog: Mutex::new(Catalog::default()),
@@ -588,6 +608,13 @@ impl Graph {
         self.next_node_id.store(id, Ordering::Relaxed);
     }
 
+    /// Raise the next-node-id floor to `id`, never lower it — the
+    /// [`GraphImport::bump_next_node_id`](relate_engine_api::GraphImport::bump_next_node_id)
+    /// seeding op.
+    pub fn bump_next_node_id(&self, id: NodeId) {
+        self.next_node_id.fetch_max(id, Ordering::Relaxed);
+    }
+
     pub fn next_rel_id(&self) -> RelId {
         self.next_rel_id.load(Ordering::Relaxed)
     }
@@ -607,6 +634,13 @@ impl Graph {
 
     pub fn set_next_rel_id(&self, id: RelId) {
         self.next_rel_id.store(id, Ordering::Relaxed);
+    }
+
+    /// Raise the next-rel-id floor to `id`, never lower it — the
+    /// [`GraphImport::bump_next_rel_id`](relate_engine_api::GraphImport::bump_next_rel_id)
+    /// seeding op.
+    pub fn bump_next_rel_id(&self, id: RelId) {
+        self.next_rel_id.fetch_max(id, Ordering::Relaxed);
     }
 
     fn read_ts(&self) -> u64 {
@@ -846,6 +880,22 @@ impl Graph {
 
     pub fn live_node_count(&self) -> usize {
         self.all_node_ids().len()
+    }
+
+    /// O(1) one-sided upper estimate of visible nodes (dense slot span plus
+    /// overflow entries, holes and deleted version chains included). Because
+    /// this never under-estimates live rows, cost gates comparing it against
+    /// visible label counts stay conservative under delete churn without
+    /// scanning or allocating.
+    pub(crate) fn approx_node_count(&self) -> u64 {
+        self.nodes.upper_len() as u64
+    }
+
+    /// O(1) one-sided upper estimate of visible relationships (dense slot span
+    /// plus overflow entries, holes and deleted version chains included). Never
+    /// under-estimates live relationships, without scanning or allocating.
+    pub(crate) fn approx_rel_count(&self) -> usize {
+        self.rels.upper_len()
     }
 
     /// True inside a write that records redo; replay (`apply_redo_inner`) does not.

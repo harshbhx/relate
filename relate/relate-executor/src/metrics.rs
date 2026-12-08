@@ -211,15 +211,17 @@ delta_counters! {
 delta_counters! {
     merge
     /// The vector-similarity scans one clause ran, by the path that served
-    /// each (ADR-0705): the packed matrix, or the `Value` sweep it declined
-    /// to. A clause that searched once reports one nonzero count; a clause
-    /// that searched per input row can report both.
+    /// each (ADR-0424): the binary companion, or the exact `Value` sweep it
+    /// declined to. A clause that searched once reports one nonzero count; a
+    /// clause that searched per input row can report both.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct VectorScanCounters: u64 {
-        /// Scans the packed matrix answered.
-        matrix,
-        /// Scans the `Value` sweep answered (the matrix declined or is off).
+        /// Scans the exact `Value` sweep answered (the companion declined or
+        /// is off).
         value_scan,
+        /// Scans the binary companion pruned and an exact rerank answered
+        /// (ADR-0424).
+        companion,
     }
 }
 
@@ -228,7 +230,7 @@ impl VectorScanCounters {
     /// wire emits its keys only when it holds, and the thread-local merge
     /// skips an empty delta by it.
     pub fn ran(&self) -> bool {
-        self.matrix + self.value_scan > 0
+        self.value_scan + self.companion > 0
     }
 }
 
@@ -420,6 +422,9 @@ pub enum KernelRung {
     Chain { hops: usize },
     /// The frontier-NFA rung over the BFS (ADR-0478).
     FrontierNfa,
+    /// The shortest-path route (ADR-0186, ADR-0776): the clause's `SHORTEST`
+    /// patterns ran as layered breadth-first searches, not as per-row walks.
+    ShortestRoute,
     /// The per-row walker — every gate's decline.
     Walker,
 }
@@ -434,6 +439,7 @@ impl KernelRung {
         match self {
             KernelRung::Chain { .. } => relate_model::wire::KernelRungWire::CHAIN,
             KernelRung::FrontierNfa => relate_model::wire::KernelRungWire::FRONTIER_NFA,
+            KernelRung::ShortestRoute => relate_model::wire::KernelRungWire::SHORTEST_ROUTE,
             KernelRung::Walker => relate_model::wire::KernelRungWire::WALKER,
         }
     }
@@ -682,8 +688,8 @@ pub struct ClauseMetricsRecord {
     /// (LABS-369) — `None` for clauses that walk nothing.
     pub start: Option<WalkStart>,
     /// Which rung served the clause's `MATCH` walk (LABS-1117): the
-    /// chain kernel, the hub-star kernel, the frontier-NFA rung, or the
-    /// per-row walker — the operator the clause's `MATCH` ladder (or, for
+    /// chain kernel, the hub-star kernel, the frontier-NFA rung, the
+    /// shortest-path route (ADR-0814), or the per-row walker — the operator the clause's `MATCH` ladder (or, for
     /// a `SEARCH` `MATCH`, its direct walker call) returned. `None`
     /// exactly when no `MATCH` operator ran: a non-`MATCH` clause; a
     /// `MATCH` a fold answered (`try_match_folds`, a boolean or walk

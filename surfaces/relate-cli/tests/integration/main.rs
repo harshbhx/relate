@@ -14,7 +14,9 @@ mod support;
 
 mod e2e_agent_context;
 mod e2e_agent_mode;
+mod e2e_bom;
 mod e2e_bundles;
+mod e2e_classify;
 mod e2e_cli;
 mod e2e_clone;
 mod e2e_cold_start;
@@ -65,8 +67,10 @@ mod e2e_statement_progress;
 mod e2e_syntax_position;
 mod e2e_telemetry;
 mod e2e_timeout;
+mod e2e_unbootstrapped_vault;
 mod e2e_upgrade;
 mod e2e_upgrade_route;
+mod e2e_walkthrough;
 mod params;
 mod wire_golden;
 

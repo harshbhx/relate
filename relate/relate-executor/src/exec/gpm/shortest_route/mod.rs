@@ -6,29 +6,41 @@
 //! partition by BFS instead of enumerate-then-select. `match_gpm_path`
 //! tries the route first; [`route_shape`] is the single guard, and every
 //! pattern it rejects falls through to enumeration unchanged. The searches
-//! come from [`crate::shortest`] (ADR-0189). Rows are bound the way the GPM
-//! walker binds them; `MATCH ... WHERE` still filters them afterwards.
+//! come from [`crate::shortest`] (ADR-0189); a decidable relationship
+//! predicate rides them as a per-relationship admission (ADR-0776). Rows
+//! are bound the way the GPM walker binds them; `MATCH ... WHERE` still
+//! filters them afterwards.
 
 use crate::UsedSet;
 use std::cell::Cell;
+use std::cell::RefCell;
+use std::rc::Rc;
 
+use relate_core::tokens::WorkspaceCharge;
 use relate_core::Result;
 use relate_ir::{MatchMode, PathPattern};
 
 use crate::ctx::ExecCtx;
 use crate::exec::pushdown::Residual;
 use crate::row::Row;
+use crate::workspace::map_entries_bytes;
 
 mod anchor;
+mod counted;
 mod end_filter;
 mod fan_drivers;
 mod far_set;
 mod filters;
+mod fold;
 mod guard;
 mod k_select;
+mod ladder;
 mod reach_cache;
+mod rel_admission;
 mod route;
 mod trail_walk;
+
+pub(crate) use fold::try_fold_shortest_return;
 
 use reach_cache::ReachCache;
 use route::Route;
@@ -39,19 +51,81 @@ use guard::{route_shape, Spelling};
 
 /// The pattern-tier state of the shortest-path route, shared by one
 /// clause's input rows (so it never spans a write): the last start's reach
-/// set and the filtered endpoint sides, each keeping its own meaning.
+/// set, the filtered endpoint sides, and the serial ids that name this
+/// clause's routes' admissions, each keeping its own meaning.
 #[derive(Default)]
 pub(crate) struct RouteCaches {
     /// The last start's reach set (see [`ReachCache`]).
     pub(super) reach: ReachCache,
     /// The pattern's filtered endpoint sides (see [`end_filter`]).
     pub(super) ends: end_filter::EndFilterCache,
+    /// Reusable bidirectional BFS scratchpad hoisted across this clause's
+    /// input rows.
+    pub(super) bfs: RefCell<crate::shortest::BfsScratch>,
+    /// The serial ids of this clause's routes' per-relationship
+    /// admissions (ADR-0776): the reach cache names one route's
+    /// admission by the id it was minted, so the identity is
+    /// clause-scoped like the cache that compares it — never a process
+    /// global, never an allocation address a later route could reuse.
+    admissions: Cell<u64>,
+    /// Whether the route took at least one (pattern, input row) of this
+    /// clause: the fact the clause's PROFILE record reports as its rung. It
+    /// lives with the clause's caches, so a nested evaluation's own routes
+    /// can never mark the enclosing clause.
+    served: Cell<bool>,
+}
+
+impl RouteCaches {
+    /// Whether the route took any evaluation of this clause.
+    pub(crate) fn served(&self) -> bool {
+        self.served.get()
+    }
+
+    /// The next admission's serial id: one per route, unique within this
+    /// clause — the one scope the reach cache compares keys in.
+    pub(super) fn next_admission_id(&self) -> u64 {
+        self.admissions.set(self.admissions.get() + 1);
+        self.admissions.get()
+    }
+}
+
+/// One memoised verdict per key — the admission-closure scaffolding the
+/// route's interior-node check and its relationship check share
+/// (ADR-0776): a verdict is computed once per key whatever the searches
+/// scan, an error every time it arises. Lives here, the two consumers'
+/// one shared module, so neither admission site hosts the other's
+/// helper.
+///
+/// The retained verdicts are charged to the workspace ledger per entry
+/// (ADR-0463): the memo holds one verdict per key the searches scan, so
+/// its peak follows the graph the way any retained structure does, and
+/// a cap refusal propagates as the search's own error. The charge
+/// releases when the route drops the admission.
+pub(super) fn memoised_verdicts<'a, K: Copy + Eq + std::hash::Hash + 'a>(
+    compute: impl Fn(K) -> Result<bool> + 'a,
+) -> Rc<dyn Fn(K) -> Result<bool> + 'a> {
+    let memo: RefCell<crate::hash_seed::IdMap<K, bool>> = RefCell::default();
+    let charge: RefCell<WorkspaceCharge> = RefCell::new(WorkspaceCharge::empty());
+    Rc::new(move |key: K| {
+        if let Some(&ok) = memo.borrow().get(&key) {
+            return Ok(ok);
+        }
+        let ok = compute(key)?;
+        let mut memo = memo.borrow_mut();
+        memo.insert(key, ok);
+        charge
+            .borrow_mut()
+            .resize_with(|| map_entries_bytes(memo.len()))?;
+        Ok(ok)
+    })
 }
 
 #[cfg(test)]
 mod anchor_tests;
 #[cfg(test)]
 mod bounded_tests;
+#[cfg(test)]
+mod counted_tests;
 #[cfg(test)]
 mod end_filter_tests;
 #[cfg(test)]
@@ -72,6 +146,8 @@ mod qpp_tests;
 mod reach_tests;
 #[cfg(test)]
 mod reject_tests;
+#[cfg(test)]
+mod rel_admission_tests;
 #[cfg(test)]
 mod route_tests;
 #[cfg(test)]
@@ -220,8 +296,7 @@ fn run_route<'a>(
     if FORCE_GPM.with(|c| c.get()) {
         return Ok(false);
     }
-    let Some(shape) = route_shape(path, filters, match_mode, used, row, ctx.params, spelling)
-    else {
+    let Some(shape) = route_shape(path, filters, match_mode, used, row, ctx, spelling) else {
         return Ok(false);
     };
     // The constructor declines (`None`) before the sink is touched, and
@@ -230,9 +305,8 @@ fn run_route<'a>(
     let Some(route) = Route::try_new(ctx, path, row, shape, &sink, caches) else {
         return Ok(false);
     };
-    let taken = route.run(&mut sink)?;
-    if taken {
-        note_route_run();
-    }
-    Ok(taken)
+    route.run(&mut sink)?;
+    caches.served.set(true);
+    note_route_run();
+    Ok(true)
 }

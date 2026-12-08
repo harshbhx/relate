@@ -12,8 +12,8 @@
 use relate_names::SmallName;
 
 use super::{
-    CallArgs, CallScope, Clause, Concurrency, DisjointBy, Expr, InTransactions, OnError, Query,
-    SingleQuery, YieldItems,
+    CallArgs, CallScope, Clause, Concurrency, DisjointBy, Expr, InTransactions, OnError,
+    Projection, Query, SingleQuery, YieldItems,
 };
 
 /// The one `CALL { … }` constructor: both spellings of the clause —
@@ -25,6 +25,18 @@ fn call_subquery(query: Query, in_transactions: Option<InTransactions>) -> Claus
         optional: false,
         scope: CallScope::None,
         in_transactions,
+        origin: crate::CallOrigin::Written,
+    }
+}
+
+/// The one `SingleQuery` arm: the part-level constructor `body` and
+/// `union_arms` build their parts from, so the arm's field set is
+/// spelled once — the kit's one-constructor discipline, one level down
+/// from `body`.
+fn single(clauses: Vec<Clause>) -> SingleQuery {
+    SingleQuery {
+        value_defs: Vec::new(),
+        clauses,
     }
 }
 
@@ -32,18 +44,22 @@ fn call_subquery(query: Query, in_transactions: Option<InTransactions>) -> Claus
 /// builds its nesting shapes from.
 pub fn body(clauses: Vec<Clause>) -> Query {
     Query {
-        parts: vec![SingleQuery { clauses }],
+        value_defs: Vec::new(),
+        parts: vec![single(clauses)],
         union_all: Vec::new(),
         next: None,
     }
 }
 
-/// A concluding `RETURN` — the projecting concluding clause.
-pub fn return_clause() -> Clause {
+/// A concluding `RETURN` projecting `items` — the projecting concluding
+/// clause; the empty case is the bare column-less `RETURN` (as
+/// `when_clause` takes its varying payload, the one `Clause::Return`
+/// field-set spelling serves every user).
+pub fn return_clause(items: Vec<Projection>) -> Clause {
     Clause::Return {
         distinct: false,
         group_by: None,
-        items: Vec::new(),
+        items,
         order: Vec::new(),
         skip: None,
         limit: None,
@@ -109,34 +125,25 @@ pub fn batched_call_clause(query: Query) -> Clause {
 /// A `NEXT`-chained body: a first stage whose one arm concludes in
 /// `first_concluding`, chained to `last` — the shape the FINAL-stage
 /// cursor tests judge (the first stage's answer never reaches the
-/// verdict, in either direction).
+/// verdict, in either direction). Built from [`body`], so the stage's
+/// own field set is spelled there.
 pub fn next_chain(first_concluding: Clause, last: Query) -> Query {
-    Query {
-        parts: vec![SingleQuery {
-            clauses: vec![first_concluding],
-        }],
-        union_all: Vec::new(),
-        next: Some(Box::new(last)),
-    }
+    let mut chain = body(vec![first_concluding]);
+    chain.next = Some(Box::new(last));
+    chain
 }
 
 /// A two-arm `UNION` stage: one arm concluding in `first`, one in
 /// `second`, plain `UNION` joiner — the shape the any-arm fold tests
 /// judge (on a validated body the arms agree; the kit spells the
-/// representative-disagreement shape validation refuses).
+/// representative-disagreement shape validation refuses). The second
+/// arm extends [`body`]'s first through [`single`], the one arm
+/// constructor.
 pub fn union_arms(first: Clause, second: Clause) -> Query {
-    Query {
-        parts: vec![
-            SingleQuery {
-                clauses: vec![first],
-            },
-            SingleQuery {
-                clauses: vec![second],
-            },
-        ],
-        union_all: vec![false],
-        next: None,
-    }
+    let mut arms = body(vec![first]);
+    arms.parts.push(single(vec![second]));
+    arms.union_all = vec![false];
+    arms
 }
 
 /// A `WHEN … THEN … / ELSE` over `branches` with an optional `ELSE`
@@ -149,5 +156,20 @@ pub fn when_clause(branches: Vec<Query>, else_query: Option<Query>) -> Clause {
             .map(|query| (Expr::Bool(true), query))
             .collect(),
         else_query: else_query.map(Box::new),
+    }
+}
+
+/// An expression-`COUNT` subquery over a one-item `RETURN` projecting
+/// `inner` — the scope-bearing expression shape the deep readers' tests
+/// nest a read under (`COUNT { RETURN … }`), spelled once so the IR
+/// walk's suite and a dependent's deep-read pins (the planner's
+/// grouping walks) cannot drift apart.
+pub fn count_subquery(inner: Expr) -> Expr {
+    Expr::CountSubquery {
+        query: body(vec![return_clause(vec![Projection {
+            expr: inner,
+            alias: Some(SmallName::from_name("xs")),
+            source_text: None,
+        }])]),
     }
 }

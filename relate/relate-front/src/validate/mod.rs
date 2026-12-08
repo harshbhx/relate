@@ -33,6 +33,14 @@
 //! - [`static_literal`]: the literal-type/constant vocabulary the static
 //!   rules share (`LiteralValueKind`, the constant fold, the arithmetic-operator
 //!   set).
+//! - [`boolean_position`]: the boolean-position policy (the literal,
+//!   list and derived-type rules) every boolean position reads.
+//! - [`static_result`]: the derived result type a boolean position reads
+//!   beyond the literal rule (a builtin call's declared return, the
+//!   arithmetic operators' result domain).
+//! - [`boolean_scope`]: the scope-ordered boolean-position pass — the
+//!   positions whose operand a binding decides (a `WITH` projection, an
+//!   `UNWIND` element, a pattern binding).
 //! - [`static_types`]: the operator rules decidable from *literal* operand
 //!   types (boolean-operator operands, `IN` lists, `properties()`,
 //!   quantifier/arithmetic mismatches).
@@ -71,9 +79,11 @@
 
 use relate_core::PreviewFeatures;
 use relate_error::{EngineError, ErrorKind};
-use relate_parser::{Clause, Expr, SearchSpec, Statement};
+use relate_parser::{Clause, Expr, ExprKind, SearchSpec, Statement};
 
 mod aggregation;
+mod boolean_position;
+mod boolean_scope;
 mod call_sites;
 mod delete;
 mod dynamic;
@@ -89,11 +99,14 @@ mod safe_mode;
 mod scope;
 mod search;
 mod self_reference;
+mod set_map_source;
 mod show;
+mod static_args;
 mod static_arithmetic;
 mod static_calls;
 mod static_literal;
 mod static_reduce;
+mod static_result;
 mod static_types;
 mod structure;
 mod writes;
@@ -109,7 +122,7 @@ pub use self::expressions::validate_expression_constraints;
 pub(crate) use self::functions::validate_function_admission;
 pub use self::functions::{
     every_name_gate, function_passes_name_gate, gated_function_names, is_known_function,
-    KNOWN_FUNCTIONS,
+    KNOWN_FUNCTIONS, SYNTAX_FORM_FUNCTIONS,
 };
 pub use self::index_hint::validate_index_hints;
 pub use self::match_shape::validate_match_shape;
@@ -119,12 +132,13 @@ pub(crate) use self::safe_mode::validate_statement_shape;
 pub use self::scope::validate_variable_types;
 pub(crate) use self::search::validate_search_clauses;
 pub(crate) use self::self_reference::validate_create_self_reference_conservative;
+use self::set_map_source::validate_set_map_sources;
 pub use self::show::{
     validate_show_column_names, validate_show_composability, validate_show_output_uniqueness,
     validate_show_requires_yield_before_return, validate_show_system_graph_reads,
 };
 pub use self::static_calls::validate_static_call_types;
-pub(crate) use self::static_types::validate_static_operator_types;
+pub use self::static_types::validate_static_operator_types;
 pub(crate) use self::structure::validate_projection_names;
 pub use self::structure::{
     validate_count_subquery_union_shapes, validate_expr_traversal_bounds, validate_foreach_body,
@@ -132,6 +146,8 @@ pub use self::structure::{
     validate_shortest_path_mixing, validate_traversal_bounds, validate_union_columns,
     validate_use_placement,
 };
+use self::structure::{validate_expression_body, ExpressionBody};
+pub use self::writes::WriteClause;
 pub(crate) use self::writes::{
     validate_expr_param_property_shorthand, validate_param_property_shorthand,
     validate_set_remove_label_no_any,
@@ -276,21 +292,37 @@ pub(crate) fn statement_uses_hybrid_search(stmt: &Statement) -> Result<bool, Eng
 /// comparison operators anywhere (at any subquery depth) -- the predicate
 /// the ADR-0371 `chronological-comparisons` preview gate checks before
 /// anything of the statement validates or lowers. The operators always
-/// parse into the `Expr::ChronologicalCompare` node (the parser recognizes
+/// parse into the `ExprKind::ChronologicalCompare` node (the parser recognizes
 /// them contextually after `IS`, so no wider grammar changes), and the
 /// gate decides only whether a statement carrying one may run. A walk error
 /// propagates: the gate never answers "no" over a tree it could not walk.
 pub(crate) fn statement_uses_chronological_comparisons(
     stmt: &Statement,
 ) -> Result<bool, EngineError> {
-    statement_any_expr(stmt, |expr| matches!(expr, Expr::ChronologicalCompare(_)))
+    statement_any_expr(stmt, |expr| {
+        matches!(&expr.kind, ExprKind::ChronologicalCompare(_))
+    })
 }
 
 /// Whether the statement's AST uses the `PATH [ ... ]` constructor anywhere --
 /// the predicate the ADR-0371 `path-construction` preview gate checks. A walk
 /// error propagates, as for the other detectors.
 pub(crate) fn statement_uses_path_construction(stmt: &Statement) -> Result<bool, EngineError> {
-    statement_any_expr(stmt, |expr| matches!(expr, Expr::PathConstruct(_)))
+    statement_any_expr(stmt, |expr| {
+        matches!(&expr.kind, ExprKind::PathConstruct(_))
+    })
+}
+
+/// Whether the statement's AST carries a GQL `VALUE` definition anywhere —
+/// a `VALUE` clause at any statement-block head, brace-isolated arm or
+/// nested body, at any subquery depth. The one predicate the ADR-0371
+/// `gql-value` preview gate checks AND the local-callable resolver reads
+/// (its rewrites take the VALUE-isolating wrapper for a body that carries
+/// one), derived from the one accessor — [`StmtRef::all_value_defs`],
+/// the same list every VALUE pass walks — so the gate cannot drift from
+/// the lists the passes themselves read.
+pub(crate) fn statement_uses_gql_value(stmt: &Statement) -> Result<bool, EngineError> {
+    statement_any_hit(stmt, |node| node.has_value_defs(), |_| false)
 }
 
 // ---- ADR-0257 nesting-depth guard and whole-tree validation ----
@@ -348,6 +380,41 @@ pub(crate) fn validate_scoped_dynamic_operands(
     dynamic::validate_scoped_operands(stmt, params)
 }
 
+/// The clause-ordered typed-builtin-argument rule over bindings and
+/// parameters ([`static_args::validate_scoped_static_arguments`]). The
+/// argument's own text is already checked by the battery's env-less pass
+/// ([`validate_static_call_types`]); this pass adds the arguments whose
+/// kind is statically known only from the surrounding clause scope or
+/// from a bound parameter — both constants at admission, which is why
+/// the reference engine rejects them during semantic analysis, whatever
+/// the row count. Scope-sensitive, so it runs per top-level statement
+/// body; nested `CALL { }` / `FOREACH` bodies are reached by its own
+/// walk.
+pub(crate) fn validate_static_argument_types(
+    stmt: &Statement,
+    params: &std::collections::BTreeMap<String, relate_core::Value>,
+) -> Result<(), EngineError> {
+    static_args::validate_scoped_static_arguments(stmt, params)
+}
+
+/// The clause-ordered boolean-position rule over the same bindings
+/// ([`boolean_scope::validate_scoped_boolean_positions`]): the boolean
+/// positions whose operand a binding decides — a variable projected from
+/// a statically-known expression, an `UNWIND`/`FOR` element, a
+/// pattern-bound entity, a subquery export — which the reference engine
+/// types during semantic analysis whatever the row count, and the
+/// battery's env-less pass could not reach. Reads only the statement
+/// text and its plan-cache placeholders (never a caller's parameter
+/// values), so a cached plan's verdicts cannot flip between executions.
+/// Scope-sensitive, so it runs per top-level statement body; nested
+/// `CALL { }` / `FOREACH` bodies are reached by its own walk.
+pub(crate) fn validate_scoped_boolean_positions(
+    stmt: &Statement,
+    preview: relate_core::PreviewFeatures,
+) -> Result<(), EngineError> {
+    boolean_scope::validate_scoped_boolean_positions(stmt, preview)
+}
+
 /// Run the ADR-0257 depth guard and then every scope-free semantic
 /// validator on `stmt` *and* on every nested statement it contains (UNION
 /// arms, NEXT stages, `CALL { }` / `WHEN` / `ELSE` bodies, FOREACH bodies,
@@ -382,12 +449,12 @@ pub(crate) fn validate_scoped_dynamic_operands(
 /// relationship uniqueness, `$param` property-map shorthand placement),
 /// per-body composition rules (USE placement, NEXT-chain admin commands,
 /// UNION column shapes, SEARCH-clause rules, SHOW output uniqueness),
-/// plus the COUNT-subquery UNION shape rules
-/// ([`validate_count_subquery_union_shapes`]), which ride the walk's
-/// *expression* visitor — the one place the battery can see which
-/// subquery kind a body belongs to (`StmtRef` cannot tell a COUNT body
-/// from an EXISTS one, and only COUNT carries the rules; CIP-63 leaves
-/// EXISTS unrestricted). The
+/// plus the EXISTS/COUNT body composition rules
+/// ([`validate_expression_body`], the COUNT-subquery UNION shape rules
+/// among them), which ride the walk's *expression* visitor — the one
+/// place the battery can see which subquery kind a body belongs to
+/// (`StmtRef` cannot tell a COUNT body from an EXISTS or COLLECT one, and
+/// the rule set differs by kind). The
 /// SEARCH inner-WHERE shape check runs at the lowering boundary instead
 /// (`crate::search_filter`, the one grammar walk). Scope-tracking
 /// validators (`validate_variable_types`, `validate_expression_constraints`,
@@ -395,9 +462,15 @@ pub(crate) fn validate_scoped_dynamic_operands(
 /// composability pair) need the enclosing body sequence — and, for a nested
 /// body, the correlated outer bindings they cannot see — so they stay
 /// top-level-only (FOREACH bodies, which share the enclosing scope, are
-/// reached by `validate_variable_types`'s own recursion instead).
+/// reached by `validate_variable_types`'s own recursion instead). Every
+/// preview gate is off here: the lowering boundary passes the store's
+/// resolved set.
 pub fn validate_statement_tree(stmt: &Statement) -> Result<(), EngineError> {
-    validate_statement_tree_with_policy(stmt, StatementPolicy::default())
+    validate_statement_tree_with_policy(
+        stmt,
+        StatementPolicy::default(),
+        ValidateOptions::default(),
+    )
 }
 
 /// [`validate_statement_tree`] with the store's resolved traversal-depth
@@ -407,7 +480,11 @@ pub fn validate_statement_tree_with_limits(
     stmt: &Statement,
     max_traversal_depth: u32,
 ) -> Result<(), EngineError> {
-    validate_statement_tree_with_policy(stmt, StatementPolicy::unsafened(max_traversal_depth))
+    validate_statement_tree_with_policy(
+        stmt,
+        StatementPolicy::unsafened(max_traversal_depth),
+        ValidateOptions::default(),
+    )
 }
 
 /// A statement body nested in a clause or an expression, by the rule set it
@@ -416,14 +493,14 @@ pub fn validate_statement_tree_with_limits(
 enum NestedBody {
     CallSubquery,
     ConditionalArm,
-    Exists,
-    Count,
+    Expression(ExpressionBody),
     Collect,
 }
 
 /// The rules every nested body owns, named once — the one decision of which
 /// apply where: 42I39's shortest-path mixing in every subquery body, the
-/// UNION-shape rules COUNT alone carries, and the call-site rules at the
+/// EXISTS/COUNT composition rules ([`validate_expression_body`], COUNT's
+/// UNION-shape rules among them), and the call-site rules at the
 /// body's call site (a `CALL { … }` body or `WHEN`/`ELSE` arm at `Body`, an
 /// `EXISTS`/`COUNT`/`COLLECT` body at `Expression`). A `WHEN`/`ELSE` arm is
 /// a conditional's branch, not a subquery, so the subquery-body rules do
@@ -434,23 +511,41 @@ enum NestedBody {
 /// statement walk and apply the rules in `validate_statement_node`; this
 /// narrower shape leaves the walk untouched while keeping one rule home.)
 fn validate_nested_body(body: &Statement, kind: NestedBody) -> Result<(), EngineError> {
-    let site = match kind {
-        NestedBody::ConditionalArm => CallSite::Body,
-        NestedBody::CallSubquery => {
-            validate_shortest_path_mixing(body)?;
-            CallSite::Body
+    let rules = kind.rules();
+    if let Some(expression) = rules.expression {
+        validate_expression_body(body, expression)?;
+    }
+    if rules.subquery {
+        validate_shortest_path_mixing(body)?;
+    }
+    self::call_sites::validate_statement_call_sites(body, rules.site)
+}
+
+/// The rule set one nested-body kind takes — decided by one exhaustive
+/// match ([`NestedBody::rules`]), so a new kind cannot be half-classified.
+struct NestedBodyRules {
+    /// The EXISTS/COUNT composition rules, for the kind that carries them.
+    expression: Option<ExpressionBody>,
+    /// A subquery's body (not a conditional's branch): 42I39's mixing rule.
+    subquery: bool,
+    /// The call site the body's call-site rules run at.
+    site: CallSite,
+}
+
+impl NestedBody {
+    fn rules(self) -> NestedBodyRules {
+        let (expression, subquery, site) = match self {
+            NestedBody::CallSubquery => (None, true, CallSite::Body),
+            NestedBody::ConditionalArm => (None, false, CallSite::Body),
+            NestedBody::Expression(expression) => (Some(expression), true, CallSite::Expression),
+            NestedBody::Collect => (None, true, CallSite::Expression),
+        };
+        NestedBodyRules {
+            expression,
+            subquery,
+            site,
         }
-        NestedBody::Count => {
-            validate_count_subquery_union_shapes(body)?;
-            validate_shortest_path_mixing(body)?;
-            CallSite::Expression
-        }
-        NestedBody::Exists | NestedBody::Collect => {
-            validate_shortest_path_mixing(body)?;
-            CallSite::Expression
-        }
-    };
-    self::call_sites::validate_statement_call_sites(body, site)
+    }
 }
 
 /// Parse `query` and run one clause-battery checker over its top-level
@@ -477,10 +572,14 @@ pub(crate) fn parse_and_validate_tree(query: &str) -> Result<(), String> {
 /// traversal-depth admission limit and the LABS-680 safe-mode shape rules
 /// ride the same battery. Crate-internal (every caller is inside
 /// `relate-front`); the historical public entries
-/// (`validate_statement_tree`) remain the public surface.
+/// (`validate_statement_tree`) remain the public surface. `options`
+/// carries the store's resolved dialect: the boolean-position policy reads
+/// its preview set to tell a gated name the admission gate will refuse
+/// from an admitted one.
 pub(crate) fn validate_statement_tree_with_policy(
     stmt: &Statement,
     policy: StatementPolicy,
+    options: ValidateOptions,
 ) -> Result<(), EngineError> {
     validate_nesting_depth(stmt)?;
     // The CALL call-site rules apply to the top-level statement's parts here,
@@ -495,7 +594,7 @@ pub(crate) fn validate_statement_tree_with_policy(
     // so the historical first-error precedence is unchanged.
     walk_statement_tree_with_operands(
         stmt,
-        &mut |node| validate_statement_node(node, policy),
+        &mut |node| validate_statement_node(node, policy, options),
         // A subquery body is its own statement, so `validate_statement_node`
         // cannot tell it from a top-level one; the 42I39 mixing rule applies
         // only inside those bodies; separate top-level MATCH clauses stay
@@ -541,13 +640,19 @@ pub(crate) fn validate_statement_tree_with_policy(
             // CREATE/MERGE/SET/CALL position is covered without a second
             // clause enumeration.
             validate_expression_slots(expr)?;
-            // The same body rule set the CALL arm applies: COUNT is the one
-            // kind carrying the UNION-shape rule (CIP-63 leaves EXISTS and
-            // COLLECT unrestricted), and every body gets the mixing check.
-            match expr {
-                Expr::CountSubquery(cs) => validate_nested_body(&cs.statement, NestedBody::Count),
-                Expr::ExistsSubquery(cs) => validate_nested_body(&cs.statement, NestedBody::Exists),
-                Expr::CollectSubquery(cs) => {
+            // The same body rule set the CALL arm applies: EXISTS and COUNT
+            // carry the expression-body composition rules (COUNT alone the
+            // UNION-shape pair), and every body gets the mixing check.
+            match &expr.kind {
+                ExprKind::CountSubquery(cs) => validate_nested_body(
+                    &cs.statement,
+                    NestedBody::Expression(ExpressionBody::Count),
+                ),
+                ExprKind::ExistsSubquery(cs) => validate_nested_body(
+                    &cs.statement,
+                    NestedBody::Expression(ExpressionBody::Exists),
+                ),
+                ExprKind::CollectSubquery(cs) => {
                     validate_nested_body(&cs.statement, NestedBody::Collect)
                 }
                 _ => Ok(()),
@@ -568,7 +673,11 @@ pub(crate) fn validate_statement_tree_with_policy(
 /// validators run their whole-chain scan at the chain's head only — the
 /// walk visits every link, and a non-head link's suffix re-scan was
 /// redundant (and quadratic on long chains).
-fn validate_statement_node(stmt: StmtRef<'_>, policy: StatementPolicy) -> Result<(), EngineError> {
+fn validate_statement_node(
+    stmt: StmtRef<'_>,
+    policy: StatementPolicy,
+    options: ValidateOptions,
+) -> Result<(), EngineError> {
     let clauses = stmt.clauses();
     validate_show_output_uniqueness(clauses)?;
     validate_param_property_shorthand(clauses)?;
@@ -588,11 +697,18 @@ fn validate_statement_node(stmt: StmtRef<'_>, policy: StatementPolicy) -> Result
     validate_use_placement(stmt)?;
     validate_next_no_admin_commands(stmt)?;
     validate_search_clauses(clauses)?;
-    validate_static_operator_types(clauses)?;
-    validate_static_call_types(clauses)?;
+    // The call-argument rules before the operator rules: semantic
+    // analysis types an operand bottom-up, so a call's own arity or
+    // argument rejection is the reference engine's first answer, ahead of
+    // the boolean position the call's declared return then fails. Each
+    // entry covers its rule's two expression sources — the VALUE
+    // definitions and the clauses — in this one order, so the pairing is
+    // the rules' own, never the battery's.
+    validate_static_call_types(stmt, options.preview)?;
+    validate_static_operator_types(stmt, options.preview)?;
     validate_limit_skip(clauses)?;
     validate_union_columns(stmt)?;
-    validate_clause_slots(clauses)?;
+    validate_clause_slots(stmt)?;
     // LABS-610: appended so every historical validator keeps its
     // first-error precedence. The expression-embedded half (pattern
     // predicates, pattern comprehensions, `shortestPath()`) rides the
@@ -624,6 +740,10 @@ fn validate_statement_node(stmt: StmtRef<'_>, policy: StatementPolicy) -> Result
     // until REL8-2596's null-target payload skip made its per-row home
     // data-dependent.
     validate_set_remove_label_no_any(clauses)?;
+    // The map-form SET source rule (live 2026.10: a plan-time 22NB1
+    // rejection regardless of rows or target nullity), appended last so
+    // every earlier validator keeps its first-error precedence.
+    validate_set_map_sources(clauses)?;
     Ok(())
 }
 
@@ -656,7 +776,7 @@ fn reject_use_only_statement(clauses: &[Clause]) -> Result<(), EngineError> {
 // e.g. `1.34E999`) is rejected at parse time in
 // `relate-parser::parser::parse_primary` — see the `TokenType::Float`
 // arm there. It must happen at parse time rather than in a validator: once a
-// numeric literal has been folded into `Expr::Literal(LiteralValue::Float(
+// numeric literal has been folded into `ExprKind::Literal(LiteralValue::Float(
 // f64::INFINITY))`, it is indistinguishable from the legitimate CIP-55
 // `Infinity`/`Inf`/`NaN` keyword literals, which also evaluate to an
 // infinite/NaN `Float` and must NOT be rejected.

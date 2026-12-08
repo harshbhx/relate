@@ -682,11 +682,23 @@ procedures):
 | --- | --- |
 | `a b` / `a OR b` | either term (implicit OR) |
 | `a AND b`, `NOT a` | both terms / exclusion (uppercase operators only) |
-| `property:term` | restrict the term to one indexed property |
+| `"alpha beta"` | exact phrase: matches the analyzed tokens in order at their exact relative positions within one indexed field (never across different properties or distinct elements of a string-list property). Under the `english` analyzer, dropped stop words leave position gaps (`"cat in the hat"` does not match `"cat hat"`). Composes with `property:` prefixes, `^B` boosts, and boolean operators (`title:"alpha beta"^2 AND NOT "gamma delta"`) |
+| `property:term` | restrict the term or phrase to one indexed property (`title:alpha`, `title:"alpha beta"`) |
 | `term~`, `term~N` | fuzzy: every indexed term within N edits (N = 0, 1 or 2; bare `~` is 2; larger integers clamp to 2; `~x` with 0 <= x < 1 is a minimum similarity, `floor((1-x) * length)` edits; `~1.5` is an error). Insert, delete, substitute and an adjacent transposition each cost one edit. Up to 50 terms per field, closest then most frequent; a closer match scores higher |
 | `term*`, `te?m`, `*term` | wildcard: `*` is any run of characters (including none), `?` exactly one; a leading wildcard is allowed. The term is lowercased (and ASCII-folded under a folding analyzer), never stemmed, and matches whole indexed terms; `?` counts one character of the folded token (`stra?e` does not match `strasse`). A matching field scores a constant 1.0 (times any boost) however many terms match; there is no expansion cap. `*` (also `field:*`, `*:*`) matches every entity with a token in the field; a `~N` suffix on a wildcard is ignored. `\*` and `\?` are literal characters, and inside quotes `*` and `?` are plain text |
 | `term^B` | multiply the clause's score by B (a non-negative number); matching is unchanged |
 | `field:term~N^B` | the forms combine |
+
+Escaping query-syntax characters: backslash (`\`) escapes any syntax character
+(`+`, `-`, `!`, `(`, `)`, `{`, `}`, `[`, `]`, `^`, `"`, `~`, `*`, `?`, `:`,
+`\`, `/`) or whitespace, and `"..."` quotes treat every character inside as
+literal text (use `\"` for a literal quote and `\\` for a literal backslash
+inside quotes). Wrapping natural-language input in quotes matches it as an
+exact phrase (`"GPT-4: overview"`, `"what is (attention)?"`); escaping
+individual syntax characters keeps ordinary term/OR matching (`GPT-4\:
+overview`, `what is \(attention\)\?`, `a\ b`). Note that unescaped `?` and `*`
+are wildcards, so escape them (`\?`, `\*`) or quote the term when passing raw
+user text.
 
 A FULLTEXT index's configured `fulltext.analyzer` analyzes its stored tokens
 and — without `WITH ANALYZER` — its query terms: `standard-folding` folds Latin
@@ -714,18 +726,19 @@ syntax error rather than a stray term. So is every Lucene construct this
 query syntax does not implement — grouping parentheses and field groups
 (`(a OR b) AND c`, `body:(a OR b)`), ranges (`[a TO b]`, `{a TO b}`),
 regular expressions (`/re/`, also after a field prefix), the
-`+`/`-`/`!` clause modifiers (also after a field prefix), a literal term the
-analyzer reads as more than one term (a quoted phrase, an escaped space, a
-quoted `a.b`), an operator with no term
-on both sides
-(`a AND`, `AND a`, `a OR OR b`), and an empty query. Quotes make one term
-literal (`"tok1*"` is the term `tok1`, also after a field prefix as in
-`title:"alpha"`), so a quoted operator or modifier (`"AND"`, `"+alpha"`,
-`"/re/"`) is that text and nothing more; quotes add no adjacency
-constraint.
-Fuzzy and boost
-behaviour follows Lucene's classic query parser and is calibrated against
-Neo4j 2026.09-enterprise (ADR-0578, ADR-0583, ADR-0672).
+`+`/`-`/`!` clause modifiers (also after a field prefix), phrase slop
+(`"alpha beta"~2`), a stray or repeated `:` (`:alpha`, `title:`, `a:b:c`),
+an operator with no term on both sides (`a AND`, `AND a`, `a OR OR b`), and an
+empty query. Every syntax error names the offending character in backticks
+(for example ``unexpected `(` ``, ``a `:` field prefix needs a term after it``)
+and points to the `\` escape or quoting path where applicable. Quotes make a
+single analyzed token literal (`"tok1*"` is the term `tok1`, also after a field
+prefix as in `title:"alpha"`, and `"AND"`, `"+alpha"`, `"/re/"` are ordinary
+terms), and when the analyzer produces two or more tokens inside quotes, they
+are matched as an exact phrase.
+Phrase, fuzzy, and boost behaviour follows Lucene's classic query parser and is
+calibrated against Neo4j 2026.09-enterprise (ADR-0578, ADR-0583, ADR-0672,
+ADR-0805).
 
 ```cypher
 CREATE FULLTEXT INDEX relNotes FOR ()-[r:RELATED_TO]-() ON EACH [r.note];
@@ -997,6 +1010,20 @@ WHERE n <> p
 RETURN count(*) AS pairs, sum(length(path)) AS hops;
 ```
 
+A relationship predicate inside the pattern — `-[r:KNOWS WHERE r.since < $year]->`,
+or a property map like `[:KNOWS {level: 2}]` — is applied to each relationship
+during the search itself, so the shortest route is picked over the
+relationships that satisfy it. The same holds for a `WHERE` conjunct of the
+`shortestPath()`/`allShortestPaths()` spellings that asks a universal question
+over the path's relationships (`none(...)`/`all(...)` over `relationships(p)`).
+The keyword selectors (`ALL SHORTEST`, `ANY SHORTEST`, `SHORTEST k`) select
+the shortest paths first and apply a clause-level `WHERE` to the selected
+paths afterwards, as GQL does: a `WHERE` that drops every selected path
+leaves no row rather than promoting a longer route — an empty result, not an
+error. A conjunct the search cannot decide per relationship (an existential
+`any(...)`, a fold over `nodes(p)`, a `length(p)` bound) is likewise answered
+per completed path.
+
 ### Parameters
 
 Use `$name` to reference query parameters:
@@ -1236,6 +1263,13 @@ Rules (CIP-231):
   invocation. A function with a query body is an implicit scalar subquery:
   the body must have a single return item and either `LIMIT 1` or a total
   aggregation; zero rows yield `null`
+- cost: a function with an expression body that uses only its parameters
+  and plain scalar forms (operators, `CASE`, property access, built-in
+  non-aggregate functions) expands into the call site, so a call costs about
+  what the written expression costs and spends no nested-evaluation budget
+  (ADR-0813). Any other body (a query body, a comprehension, a subquery,
+  an aggregate) and every procedure runs as a nested subquery per call and
+  counts two passes of the per-statement nested-evaluation budget
 - parameter/output/return types are parsed and validated (no `NOT NULL`
   anywhere in a signature type; a literal default must match its parameter
   type) but not enforced at runtime (this engine has no static expression
@@ -1248,6 +1282,58 @@ Rules (CIP-231):
 - every return item of a procedure body's emitting `RETURN` must be aliased;
   `YIELD` maps the body's columns (a `FINISH` body needs none). `YIELD …
   WHERE` on a local procedure call is not supported yet (an authored error)
+
+### GQL VALUE definitions (VALUE, preview)
+
+`VALUE` names a query's own constants (GQL's value variable
+definitions, behind the `RELATE_PREVIEW=gql-value` preview gate,
+ADR-0371 / ADR-0811). One or more `VALUE` clauses head a statement
+block — the top level, or a braced body (`CALL { … }` / `CALL (…) { … }`,
+a conditional arm, a subquery expression, a braced `NEXT` statement) —
+ahead of every clause including `USE`:
+
+```cypher
+VALUE minAge = 18, scale = 2
+MATCH (p:Person)
+WHERE p.age >= minAge
+RETURN p.age * scale AS scaled;
+```
+
+Bindings are scope constants, evaluated once per scope entry: a
+statement-level `VALUE` evaluates once for the whole statement — shared
+across `UNION` arms and the `NEXT` chain, so `VALUE x = rand() RETURN x
+UNION RETURN x` yields one value — while a `VALUE` inside a braced body
+evaluates on every entry (per outer row for a correlated `CALL`), and a
+binding inside a braced statement crosses `NEXT` only through that
+stage's `RETURN`. From their clause onward, bindings read like
+parameters: usable inside aggregating projections without grouping by
+them, and a later `VALUE` clause can read an earlier binding
+(`VALUE x = 1 VALUE y = x + 1`; `VALUE x = 1, y = x` is rejected —
+bindings of one clause cannot read each other).
+
+Rules:
+
+- `VALUE` sits only at the head, before every clause (`USE g VALUE x = 1`
+  and `RETURN 1 NEXT VALUE y = 2` are syntax errors; `VALUE x = 1 USE
+  neo4j RETURN x` is fine)
+- binding names must be new — a collision with a name already in scope,
+  or within the same clause, is rejected; inside a `CALL () { … }` body
+  a `VALUE` binding may shadow a descoped outer name
+- an initializer may not directly contain an aggregating function; any
+  other expression runs, including graph-reading subquery expressions
+  (`VALUE x = EXISTS { (:A)-[:R]->(:B) }`)
+- `RETURN *` / `WITH *` never expand `VALUE` bindings — name them
+  explicitly (`RETURN *, x`), or let a projection that lists them carry
+  them (`WITH x RETURN *` expands `x`)
+- the deprecated importing-`WITH` subquery call and `VALUE` cannot be
+  combined, from either side; `CALL { … } IN TRANSACTIONS` cannot sit
+  directly in a statement block carrying `VALUE` (a `VALUE` inside such
+  a call's inner body is fine)
+- `EXPLAIN`/`PROFILE` show the definitions as a `Value` plan node
+  naming the bindings
+
+A `VALUE` initializer may call a local function
+([above](#local-callables-define-preview)) when both gates are on.
 
 ### Vector type
 
@@ -1262,7 +1348,7 @@ CALL db.index.vector.queryNodes('embIdx', 5, $query) YIELD node, score RETURN no
 ### UUID type
 
 A first-class 128-bit UUID value (CIP-246) with `uuid()` (random,
-v7-shaped), `uuid('...')` (strict RFC-4122 parse), and
+v7-shaped), `uuid('...')` (strict RFC-9562 parse), and
 `uuid(mostSigBits, leastSigBits)` constructors plus the
 `uuid.mostSignificantBits`/`uuid.leastSignificantBits` accessors; usable in
 `IS :: UUID` predicates, `valueType()` (`UUID NOT NULL`), `toString`, and
@@ -1295,6 +1381,13 @@ CREATE GRAPH TYPE SOGraph AS {
   (q)-[:TAGGED]->(t)
 };
 ```
+
+A single-label node element type with no implied labels and no properties
+(`(:Tag =>)` or `(:Tag => {})`) is rejected as ineffectual — a declared
+node type must carry at least one property declaration or implied label
+(for example `(:Tag => :Thing)`). Relationship endpoints can still constrain
+a label without declaring a node type for it by using a plain label
+reference without `=>` (for example `(:Question =>)-[:TAGGED =>]->(:Tag)`).
 
 `CREATE GRAPH TYPE` only registers a named type; the database's *current*
 graph type is separate and stays empty until set (Neo4j behaves the same
@@ -1393,12 +1486,16 @@ narrowed by ADR-0584).
 
 Beyond the openCypher function set, Relate adds GQL string functions (`trim(BOTH/LEADING/TRAILING x FROM s)`, `normalize(s, NFC)`, `char_length`), IEEE-conformant and hyperbolic math, the `||` string/list concatenation operator, `NULLIF`, `allReduce()`, `elementId()`, `valueType()`, aggregate set-quantifiers (`count(DISTINCT x)`), and many GQL function aliases. See the [Functions reference](./functions.md).
 
-Three further function names the engine has implemented are not part of
+Two further function names the engine has implemented are not part of
 the dialect in this build (ADR-0497 §4, hidden with their scopes,
-ADR-0756): `coll.zip`, the `coll.hasAnyOf`/`coll.hasAllOf`/`coll.hasNoneOf`
+ADR-0756): the `coll.hasAnyOf`/`coll.hasAllOf`/`coll.hasNoneOf`
 family and the GQL `stddev_samp`/`stddev_pop` spellings. Each answers as
 the ordinary unknown-function error (42N48), and the default dialect lists
-none of them in `SHOW FUNCTIONS`.
+none of them in `SHOW FUNCTIONS`. The implemented `coll.zip` is
+preview-gated instead (ADR-0497 §4's name gate):
+`RELATE_PREVIEW=coll-zip` makes it callable and `SHOW FUNCTIONS`-listed,
+and without the opt-in the name answers as the ordinary unknown-function
+error (42N48) with no catalogue row.
 
 ### Path construction and concatenation (not supported)
 

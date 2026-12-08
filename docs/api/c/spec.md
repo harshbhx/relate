@@ -88,14 +88,14 @@ Where a failure comes back:
 
 | failure | status | where the shape is |
 | --- | --- | --- |
-| a statement fails (syntax, type, arithmetic, constraint, conflict, missing parameter, …) | `relate_query_params` returns **`RELATE_OK`**, `*out` is an **error result** | `relate_result_is_error(r) == 1` and `relate_result_error_json(r)` — result-owned, **do not free**; destroy the result as usual |
-| `relate_query_params` itself fails (NULL/poisoned connection, caught panic, an argument that failed to decode such as invalid UTF-8, a list builder passed as params) | `RELATE_ERROR`, `*out` is NULL | the trailing `char **error_json` out-param — caller-owned, free with `relate_free_string` |
+| a statement fails (syntax, type, arithmetic, constraint, conflict, missing parameter, …) | `relate_query_params` / `relate_classify_params` returns **`RELATE_OK`**, `*out` is an **error result** | `relate_result_is_error(r) == 1` and `relate_result_error_json(r)` — result-owned, **do not free**; destroy the result as usual |
+| `relate_query_params` / `relate_classify_params` itself fails (NULL/poisoned connection, caught panic, an argument that failed to decode such as invalid UTF-8, a list builder passed as params) | `RELATE_ERROR`, `*out` is NULL | the trailing `char **error_json` out-param — caller-owned, free with `relate_free_string` |
 | any other fallible status call: `database_open`, `database_open_read_only`, `connect_namespace`, `conn_set_namespace`, `conn_set_statement_timeout`, `conn_begin`, `conn_commit`, `conn_rollback`, `checkpoint`, every params putter | `RELATE_ERROR` | the trailing `error_json` out-param — caller-owned |
 | a walker accessor refuses | NULL / -1 / `RELATE_ERROR` | none — the return value is the whole report (see the walker) |
 | `relate_database_close(NULL)` / `relate_disconnect(NULL)` | `RELATE_ERROR` | none — these two calls have no `error_json` out-param |
 
 **The one trap:** a failing statement returns `RELATE_OK`. After every
-`RELATE_OK` from `relate_query_params`, test
+`RELATE_OK` from `relate_query_params` or `relate_classify_params`, test
 `relate_result_is_error` before reading cells.
 
 **Opting out.** Pass NULL for an `error_json` out-param and the call reports
@@ -163,6 +163,7 @@ Every function the header declares. `relate_status` is
 | Function | Returns | Notes |
 | --- | --- | --- |
 | `relate_query_params(relate_connection conn, const char *cypher, const relate_params params, relate_query_result *out, char **error_json)` | status | the one query entry point (ADR-0220). `params` is a builder root or a `put_map` child (read, not modified, reusable) or NULL for no parameters; a list builder is refused. A statement failure returns `RELATE_OK` with an error result; `RELATE_ERROR` is connection-level only, with `*out` NULL |
+| `relate_classify_params(relate_connection conn, const char *cypher, const relate_params params, relate_query_result *out, char **error_json)` | status | classify a statement without executing it (ADR-0773): the statement **as sent** planned with `params` bound (same rules as `relate_query_params`), answered with the EXPLAIN run's result shape — `relate_result_query_type`, `relate_result_plan_json` and `relate_result_notifications` populated, no columns or rows. Nothing executes under any preamble: `PROFILE CREATE (n)` answers `"w"` and leaves the graph untouched. A syntax error rides the result (`RELATE_OK`, error result) echoing the caller's own statement with the caller's caret — byte-identical to `relate_query_params`'s report, no injected `EXPLAIN` prefix. Same error-channel rules as `relate_query_params` |
 | `relate_conn_begin(relate_connection conn, char **error_json)` | status | explicit transaction (ADR-0028); single-level, one active per connection |
 | `relate_conn_commit(relate_connection conn, char **bookmark_out, char **error_json)` | status | commits the explicit transaction. `RELATE_OK`: `*bookmark_out` is the bookmark — caller-owned, free with `relate_free_string` — or NULL when the transaction committed nothing. `RELATE_ERROR`: the commit failed, `*bookmark_out` is NULL and `*error_json` carries the shape. A NULL `bookmark_out` is a refused call (the transaction is **not** committed) — see Bookmarks |
 | `relate_conn_rollback(relate_connection conn, char **error_json)` | status | rolls back |
@@ -256,7 +257,7 @@ stays usable:
 | `relate_value_year/_month/_day(v, int64_t *out)` | DATE, DATETIME, LOCAL_DATETIME | month 1-12, day 1-31 |
 | `relate_value_hour/_minute/_second/_nanosecond(v, int64_t *out)` | TIME, LOCAL_TIME, DATETIME, LOCAL_DATETIME | nanosecond is sub-second, 0-999999999 |
 | `relate_value_offset_seconds(v, int64_t *out)` | TIME, DATETIME | the UTC offset |
-| `relate_value_zone(v)` | TIME, DATETIME | the IANA zone id (`"Europe/Stockholm"`), or `""` when the value carries only an offset (always `""` for TIME); result-owned |
+| `relate_value_zone(v)` | TIME, DATETIME | the named-zone id (`"Europe/Stockholm"`, `"UTC"`), or `""` when the value carries only an offset (always `""` for TIME); result-owned |
 | `relate_value_duration(v, int64_t *months, *days, *seconds, *nanos)` | DURATION | the four lossless components; `PT36H` ≠ `P1DT12H` |
 | `relate_value_point(v, int32_t *srid, int32_t *dim, double *x, *y, *z)` | POINT | dim 2 or 3; x/y = longitude/latitude for a geographic srid; `z` written only when `*dim` is 3; every out-param must be non-NULL |
 | `relate_value_vector_dtype(v)` | VECTOR | the engine's canonical coordinate-type name — `INTEGER8`, `INTEGER16`, `INTEGER32`, `INTEGER`, `FLOAT16`, `BFLOAT16`, `FLOAT32` or `FLOAT`; result-owned |
@@ -339,7 +340,7 @@ are read as C strings; an interior NUL in a name is a defined refusal).
 | `relate_params_put_local_time(p, name, hour, minute, second, nanosecond, &err)` | wall clock only |
 | `relate_params_put_time(p, name, hour, minute, second, nanosecond, offset_seconds, zone, &err)` | wall clock + offset; a non-NULL zone supplies the offset, resolved at the current instant as Cypher's `time({timezone: …})` does — a TIME keeps no zone id |
 | `relate_params_put_local_datetime(p, name, y, mo, d, h, mi, s, ns, &err)` | wall clock only |
-| `relate_params_put_datetime(p, name, y, mo, d, h, mi, s, ns, offset_seconds, zone, &err)` | NULL zone: offset-only. Non-NULL IANA zone: the value keeps the zone (the walker reads it back); the offset is resolved from it at that wall clock, `offset_seconds` ignored; a DST overlap takes the earlier offset (ADR-0178), a gap refuses |
+| `relate_params_put_datetime(p, name, y, mo, d, h, mi, s, ns, offset_seconds, zone, &err)` | NULL zone: offset-only. Non-NULL named zone (an IANA region or a `UTC`/`GMT`-prefixed zone like `"UTC"`): the value keeps the zone in its canonical spelling (`utc` keeps `UTC`, `gmt+3` keeps `GMT+03:00`; the walker reads it back); the offset is resolved from it at that wall clock, `offset_seconds` ignored; a DST overlap takes the earlier offset (ADR-0178), a gap refuses |
 | `relate_params_put_duration(p, name, months, days, seconds, nanos, &err)` | any int64 values; the walker reads back the engine's normalized split |
 | `relate_params_put_point(p, name, int32_t srid, x, y, const double *z, &err)` | 7203/4326 with `z` NULL; 9157/4979 with `z` pointing at the third coordinate; any other pairing refuses |
 | `relate_params_put_vector_float(p, name, const char *dtype, const double *values, size_t dim, &err)` | the four `FLOAT*` dtypes; each coordinate exactly representable |
@@ -561,9 +562,11 @@ plan.
   peak_wal_bytes}`) when the operator is a `CALL { … } IN TRANSACTIONS`
   whose arm ran batches (REL8-2047), absent otherwise; and the
   operator-specific counter groups, each present only when its operator
-  ran on the node: `vector_scan` (`{matrix, value_scan}` — the vector scans
-  by the path that served each, the packed matrix of ADR-0705 or the value
-  sweep it declined to), `expand_into` (`{probes, reversed}`) and `hash_join`
+  ran on the node: `vector_scan` (`{value_scan, companion}` — the vector
+  scans by the path that served each: the binary companion of ADR-0424
+  (approximate ids, exact scores, recall set by the expansion factor,
+  ADR-0801), or the exact value sweep it declines to; the packed matrix was
+  deleted, ADR-0786), `expand_into` (`{probes, reversed}`) and `hash_join`
   (`{build_rows, probe_rows, semi_mask_rejected}`).
 - Field names are `snake_case` and numbers are numbers; there is no nested
   `args` map and no rendered text to parse. A breaking change bumps the

@@ -10,15 +10,15 @@
 //! serves every value position, and one WHERE-side walk
 //! ([`validate_expr_in_where`]) validates the predicate positions.
 
-use crate::ident_hash::IdentHashSet;
-use relate_names::SmallName;
-
 use relate_error::{EngineError, ErrorKind};
-use relate_parser::{Expr, PatternPath};
+use relate_parser::{Expr, ExprKind, PatternPath};
 
 use super::scope::{ExprScope, VarType};
-use crate::ast::collect::{check_name_defined, check_pattern_vars_allowed, has_relationship};
-use crate::ast::tree::{is_boolean_operator, unparen, walk_expr, walk_expr_with};
+use crate::ast::boolean_slot::is_boolean_operator;
+use crate::ast::collect::{
+    check_name_defined, check_pattern_vars_allowed, has_relationship, NameSet,
+};
+use crate::ast::tree::{unparen, walk_expr, walk_expr_with};
 
 /// Check that an expression used in WHERE doesn't violate pattern
 /// predicate rules: `size(<pattern>)` is illegal anywhere in it, and the
@@ -42,15 +42,15 @@ pub(super) fn validate_expr_in_where(expr: &Expr, scope: &ExprScope) -> Result<(
     // entity variable used as a predicate is the single-node rejection.
     walk_expr_with(
         expr,
-        &mut |e| match e {
-            Expr::PatternPredicate(pp) => validate_pattern_predicate(&pp.pattern, scope.names()),
-            Expr::Paren(inner) => match inner.as_ref() {
+        &mut |e| match &e.kind {
+            ExprKind::PatternPredicate(pp) => validate_pattern_predicate(&pp.pattern, scope),
+            ExprKind::Paren(inner) => match &inner.as_ref().kind {
                 // A name the carrier classifies as an entity
                 // ([`VarType::is_entity`]) reads as a single-node
                 // pattern; every other name is a value whose parens are
                 // grouping.
-                Expr::Variable(v) if scope.kind_of(v).is_some_and(VarType::is_entity) => {
-                    check_name_defined(v, scope.names())?;
+                ExprKind::Variable(v) if scope.kind_of(v).is_some_and(VarType::is_entity) => {
+                    check_name_defined(v, scope)?;
                     Err(single_node_predicate_error())
                 }
                 _ => Ok(()),
@@ -74,7 +74,7 @@ pub(super) fn validate_expr_in_where(expr: &Expr, scope: &ExprScope) -> Result<(
         |parent, child| {
             predicate_position(parent, child)
                 || is_exists_pattern_arg(parent, child)
-                || matches!(parent, Expr::Paren(_))
+                || matches!(&parent.kind, ExprKind::Paren(_))
         },
         crate::ast::tree::SubqueryDescent::Opaque,
     )
@@ -89,10 +89,10 @@ pub(super) fn validate_expr_in_where(expr: &Expr, scope: &ExprScope) -> Result<(
 /// here as it always has.
 fn check_size_over_pattern(expr: &Expr) -> Result<(), EngineError> {
     walk_expr(expr, &mut |e| {
-        if let Expr::FunctionCall(fc) = e {
+        if let ExprKind::FunctionCall(fc) = &e.kind {
             if fc.name.with_str(str::to_lowercase) == "size"
                 && fc.args.len() == 1
-                && matches!(&fc.args[0], Expr::PatternPredicate(_))
+                && matches!(&fc.args[0].kind, ExprKind::PatternPredicate(_))
             {
                 return Err(EngineError::semantic(
                     ErrorKind::UnexpectedSyntax,
@@ -109,7 +109,7 @@ fn check_size_over_pattern(expr: &Expr) -> Result<(), EngineError> {
 /// - Must not introduce new unbound variables.
 fn validate_pattern_predicate(
     pattern: &PatternPath,
-    scope: &IdentHashSet<SmallName>,
+    scope: &impl NameSet,
 ) -> Result<(), EngineError> {
     // Check: single-node pattern predicate like `(n)` is invalid — the
     // canonical relationship-bearing test, the same depth model the
@@ -121,7 +121,7 @@ fn validate_pattern_predicate(
     // Check for unbound variables introduced by the pattern predicate: the
     // canonical pattern-variable walk gated by the canonical
     // every-name-must-be-allowed fold.
-    check_pattern_vars_allowed(std::slice::from_ref(pattern), |v| scope.contains(v))
+    check_pattern_vars_allowed(std::slice::from_ref(pattern), |v| scope.contains_name(v))
 }
 
 /// The one "a single node is not a valid pattern predicate" rejection: the
@@ -154,7 +154,7 @@ pub(super) fn check_no_pattern_in_value_position(
     walk_expr_with(
         expr,
         &mut |e| {
-            if matches!(e, Expr::PatternPredicate(_)) {
+            if matches!(&e.kind, ExprKind::PatternPredicate(_)) {
                 Err(EngineError::semantic(
                     ErrorKind::UnexpectedSyntax,
                     format!("pattern expressions are not allowed in {position}"),
@@ -186,7 +186,7 @@ pub(super) fn check_no_pattern_in_value_position(
 fn pattern_home(parent: &Expr, child: &Expr) -> bool {
     binds_own_variable_slot(parent, child)
         || is_exists_pattern_arg(parent, child)
-        || (matches!(unparen(child), Expr::PatternPredicate(_))
+        || (matches!(&unparen(child).kind, ExprKind::PatternPredicate(_))
             && predicate_position(parent, child))
 }
 
@@ -197,11 +197,12 @@ fn pattern_home(parent: &Expr, child: &Expr) -> bool {
 /// descended into — a pattern buried below it (`exists(1 + (n)--())`)
 /// is not the legacy form and stays rejected by the walks above.
 fn is_exists_pattern_arg(parent: &Expr, child: &Expr) -> bool {
-    match parent {
-        Expr::FunctionCall(fc)
+    match &parent.kind {
+        ExprKind::FunctionCall(fc)
             if fc.name.with_str(|n| n.eq_ignore_ascii_case("exists")) && fc.args.len() == 1 =>
         {
-            std::ptr::eq(&fc.args[0], child) && matches!(unparen(child), Expr::PatternPredicate(_))
+            std::ptr::eq(&fc.args[0], child)
+                && matches!(&unparen(child).kind, ExprKind::PatternPredicate(_))
         }
         _ => false,
     }
@@ -217,12 +218,12 @@ fn is_exists_pattern_arg(parent: &Expr, child: &Expr) -> bool {
 /// whose slot binds its own loop variable is a predicate home
 /// ([`pattern_home`]'s first disjunct), never a value position.
 fn binds_own_variable_slot(parent: &Expr, child: &Expr) -> bool {
-    let slot = match parent {
-        Expr::ListComprehension(lc) => lc.where_expr.as_ref(),
-        Expr::MapComprehension(mc) => mc.where_expr.as_ref(),
-        Expr::PatternComprehension(pc) => pc.where_expr.as_ref(),
-        Expr::Quantifier(q) => q.predicate.as_ref(),
-        Expr::AllReduce(ar) => Some(&ar.predicate),
+    let slot = match &parent.kind {
+        ExprKind::ListComprehension(lc) => lc.where_expr.as_ref(),
+        ExprKind::MapComprehension(mc) => mc.where_expr.as_ref(),
+        ExprKind::PatternComprehension(pc) => pc.where_expr.as_ref(),
+        ExprKind::Quantifier(q) => q.predicate.as_ref(),
+        ExprKind::AllReduce(ar) => Some(&ar.predicate),
         _ => return false,
     };
     slot.is_some_and(|s| std::ptr::eq(s, child))
@@ -238,12 +239,12 @@ fn binds_own_variable_slot(parent: &Expr, child: &Expr) -> bool {
 /// parenthesized group is handled at each walk's edge — transparent for
 /// the shape through [`unparen`], never for the position.
 fn predicate_position(parent: &Expr, child: &Expr) -> bool {
-    match parent {
-        Expr::Unary(u) if is_boolean_operator(u.op) => std::ptr::eq(&u.expr, child),
-        Expr::Binary(b) if is_boolean_operator(b.op) => {
+    match &parent.kind {
+        ExprKind::Unary(u) if is_boolean_operator(u.op) => std::ptr::eq(&u.expr, child),
+        ExprKind::Binary(b) if is_boolean_operator(b.op) => {
             std::ptr::eq(&b.left, child) || std::ptr::eq(&b.right, child)
         }
-        Expr::Case(c) => c
+        ExprKind::Case(c) => c
             .whens
             .iter()
             .any(|when| std::ptr::eq(&when.condition, child)),

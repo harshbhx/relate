@@ -14,35 +14,44 @@
 //!   [`validate_clause_slots`]).
 //! - [`ambiguity`]: RETURN/WITH grouping-key ambiguity in mixed expressions
 //!   (`is_ambiguous_aggregation` and the shared grouping-key variable set).
+//! - [`nesting`]: the nested-aggregation rule — no aggregating call
+//!   inside another's arguments, through any wrapper or `CASE` arm, in
+//!   any projection clause of any statement body.
 //!
 //! This root holds the scope-tracking driver
 //! ([`validate_aggregation_semantics`]), the grouping-key extraction
-//! ([`grouping_key_exprs`]), the root-level per-call checks (nested
-//! aggregation, non-constant arguments, and single-input arity — all
-//! riding the shared [`check_agg_calls`] scaffold), and the shared
-//! expression helpers the concerns build on.
+//! ([`grouping_key_exprs`]), the root-level per-call checks (non-constant
+//! arguments and single-input arity on the shared
+//! [`check_agg_calls_with`] scaffold's [`agg_enter_child`] reach — the
+//! nesting module rides its full reach), and the shared expression
+//! helpers the concerns build on.
 
+use crate::ast::stmt_ref::StmtRef;
 use crate::ident_hash::IdentHashSet;
 use relate_names::SmallName;
 
 use relate_error::{EngineError, ErrorKind};
 use relate_ir::AggregateArity;
 use relate_parser::{
-    Clause, Expr, FunctionCallExpr, GroupBySpec, OrderByItem, ReturnItem, Statement,
+    Clause, Expr, ExprKind, FunctionCallExpr, GroupBySpec, OrderByItem, ReturnItem, Statement,
 };
 
-use crate::agg::contains_aggregation;
+use crate::agg::{contains_aggregation, contains_aggregation_anywhere};
 use crate::ast::collect::collect_expr_variables;
 use crate::ast::naming::effective_expr;
-use crate::ast::tree::{unparen, var_property, walk_expr_with, SubqueryDescent};
-
-use crate::agg::SINGLE_INPUT_AGGREGATES;
+use crate::ast::tree::{
+    contains_call_matching, unparen, var_property, walk_expr_with, SubqueryDescent,
+};
 
 mod ambiguity;
+mod nesting;
 mod non_aggregating;
 mod order_by;
 
 use self::ambiguity::{is_ambiguous_aggregation, GroupingKeys};
+use self::nesting::{
+    check_nested_aggregation_in_items, check_nested_aggregation_in_statement_tree,
+};
 
 pub use self::non_aggregating::{validate_clause_slots, validate_expression_slots};
 pub use self::order_by::validate_order_by_aggregation;
@@ -54,9 +63,9 @@ fn is_aggregation_fn(name: &str) -> bool {
 
 /// Check if an expression is a direct aggregation call (not nested inside another expression).
 fn is_direct_aggregation(expr: &Expr) -> bool {
-    match expr {
-        Expr::CountStar => true,
-        Expr::FunctionCall(fc) => fc.name.with_str(is_aggregation_fn),
+    match &expr.kind {
+        ExprKind::CountStar => true,
+        ExprKind::FunctionCall(fc) => fc.name.with_str(is_aggregation_fn),
         _ => false,
     }
 }
@@ -66,19 +75,23 @@ fn is_direct_aggregation(expr: &Expr) -> bool {
 /// Property *values*, and StringInterp embeds — expressed as a
 /// [`walk_expr_with`] edge filter mirroring `contains_aggregation`, not a
 /// second hand-rolled recursion. Function-call arguments are *not* part of
-/// the vocabulary: the checks that ride this filter treat a non-aggregating
-/// call's arguments as opaque (the historical verdict — e.g. nested
-/// aggregation hidden inside `sin(...)` is not re-checked there) and
-/// consume an aggregating call's arguments through their own per-argument
-/// predicate instead of walking them.
+/// the vocabulary: the checks that ride this filter (non-constant
+/// arguments, single-input arity) treat a non-aggregating call's arguments
+/// as opaque and consume an aggregating call's arguments through their own
+/// per-argument predicate instead of walking them. The nested-aggregation
+/// rule ([`nesting`]) is the one policy that cannot ride this filter: it
+/// must visit the aggregating calls a scalar wrapper hides
+/// (`size(collect(sum(x)))`), so it walks the full reach instead.
 fn agg_enter_child(parent: &Expr, child: &Expr) -> bool {
-    match parent {
-        Expr::Binary(_) | Expr::Comparison(_) | Expr::Unary(_) | Expr::Paren(_) => true,
+    match &parent.kind {
+        ExprKind::Binary(_) | ExprKind::Comparison(_) | ExprKind::Unary(_) | ExprKind::Paren(_) => {
+            true
+        }
         // A dynamic property key (`n[<expr>]`) is not descended into; the
         // static value side always is.
-        Expr::Property(p) => std::ptr::eq(child, &p.expr),
+        ExprKind::Property(p) => std::ptr::eq(child, &p.expr),
         // The walker only offers the Interp embeds as children.
-        Expr::StringInterp(_) => true,
+        ExprKind::StringInterp(_) => true,
         _ => false,
     }
 }
@@ -86,53 +99,74 @@ fn agg_enter_child(parent: &Expr, child: &Expr) -> bool {
 /// The one per-aggregation-call guard scaffold (F-4-5/F-4-6/F-4-8): at an
 /// aggregating function call (a node of the shared walker's visit, the
 /// walker owning the recursion), `pred` judges the call itself — its
-/// error propagates. The walker's edge filter ([`agg_enter_child`]) never
-/// descends into function-call arguments: an aggregating call's arguments
-/// are consumed by `pred`, and a non-aggregating call's arguments were
-/// opaque to the historical hand-rolled recursion. Every root-level
-/// aggregation check rides this single walk.
-fn check_agg_calls(
+/// error propagates. `enter_child` selects the walk's reach: the module's
+/// shared vocabulary ([`agg_enter_child`]) for the checks that treat a
+/// non-aggregating call's arguments as opaque (non-constant arguments,
+/// single-input arity) and consume an aggregating call's arguments
+/// through their own per-argument predicate; the full reach
+/// (`|_, _| true`, [`walk_expr`]'s descent) for the nested-aggregation
+/// rule ([`nesting`]), which must visit the aggregating calls a scalar
+/// wrapper hides (`size(collect(sum(x)))`).
+fn check_agg_calls_with(
     expr: &Expr,
     mut pred: impl FnMut(&FunctionCallExpr) -> Result<(), EngineError>,
+    enter_child: impl Fn(&Expr, &Expr) -> bool,
 ) -> Result<(), EngineError> {
     let mut visit = |node: &Expr| {
-        if let Expr::FunctionCall(fc) = node {
+        if let ExprKind::FunctionCall(fc) = &node.kind {
             if fc.name.with_str(is_aggregation_fn) {
                 pred(fc)?;
             }
         }
         Ok(())
     };
-    walk_expr_with(expr, &mut visit, agg_enter_child, SubqueryDescent::Opaque)
+    walk_expr_with(expr, &mut visit, enter_child, SubqueryDescent::Opaque)
 }
 
-/// The per-argument adapter of [`check_agg_calls`]: every argument of an
-/// aggregating call must fail `pred` — one that satisfies it raises the
-/// `kind`/`msg` semantic error.
+/// [`check_agg_calls_with`] over the module's shared child-descent
+/// vocabulary ([`agg_enter_child`]) — the reach the non-constant-argument
+/// and single-input-arity checks keep.
+fn check_agg_calls(
+    expr: &Expr,
+    pred: impl FnMut(&FunctionCallExpr) -> Result<(), EngineError>,
+) -> Result<(), EngineError> {
+    check_agg_calls_with(expr, pred, agg_enter_child)
+}
+
+/// The per-argument adapter of [`check_agg_calls_with`]: every argument
+/// of an aggregating call must fail `pred` — one that satisfies it
+/// raises the `kind`/`msg` semantic error. `enter_child` is the walk's
+/// reach, threaded straight through to the scaffold.
+fn check_agg_args_with(
+    expr: &Expr,
+    pred: impl Fn(&Expr) -> bool,
+    kind: ErrorKind,
+    msg: &str,
+    enter_child: impl Fn(&Expr, &Expr) -> bool,
+) -> Result<(), EngineError> {
+    check_agg_calls_with(
+        expr,
+        |fc| {
+            if fc.args.iter().any(&pred) {
+                Err(EngineError::semantic(kind, msg.to_string()))
+            } else {
+                Ok(())
+            }
+        },
+        enter_child,
+    )
+}
+
+/// [`check_agg_args_with`] over the module's shared child-descent
+/// vocabulary ([`agg_enter_child`]) — the reach the non-constant-argument
+/// check keeps.
 fn check_agg_args(
     expr: &Expr,
     pred: impl Fn(&Expr) -> bool,
     kind: ErrorKind,
     msg: &str,
 ) -> Result<(), EngineError> {
-    check_agg_calls(expr, |fc| {
-        if fc.args.iter().any(&pred) {
-            Err(EngineError::semantic(kind, msg.to_string()))
-        } else {
-            Ok(())
-        }
-    })
-}
-
-/// Check for nested aggregation: aggregation calls inside arguments of aggregation functions.
-/// e.g., count(count(*)) should raise NestedAggregation.
-fn check_nested_aggregation(expr: &Expr) -> Result<(), EngineError> {
-    check_agg_args(
-        expr,
-        contains_aggregation,
-        ErrorKind::NestedAggregation,
-        "aggregation functions cannot be nested",
-    )
+    check_agg_args_with(expr, pred, kind, msg, agg_enter_child)
 }
 
 /// Check for non-constant expressions inside aggregation function args.
@@ -140,10 +174,62 @@ fn check_nested_aggregation(expr: &Expr) -> Result<(), EngineError> {
 fn check_non_constant_in_aggregation(expr: &Expr) -> Result<(), EngineError> {
     check_agg_args(
         expr,
-        contains_non_deterministic,
+        contains_aggregate_nondeterministic_call,
         ErrorKind::NonConstantExpression,
         "non-constant expression used inside aggregation",
     )
+}
+
+/// Whether the position being checked types an aggregating call's
+/// return (`static_result::aggregate_return`) or leaves every
+/// aggregate-bearing operand to the aggregation-placement rules that own
+/// it. The reference engine (2026.10.2, probed 2026-12-05) types a
+/// projection item's boolean operands — `RETURN count(*) OR true` is the
+/// compile-time mismatch — while every predicate slot and every
+/// non-projection expression answers the aggregation-placement error
+/// first (`WHERE count(*) OR true`, `SET n.x = count(*) OR true`); the
+/// env-less battery is position-blind, so it always defers, and the
+/// scope-ordered pass constructs the one typed position it can name (a
+/// projection item) at its visitor method — the position lives there,
+/// and travels to the boolean-position slot rejections and the
+/// arithmetic operand rule.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum AggregateOperands {
+    /// A projection item's expression: an aggregating call's return is
+    /// typed like any other derived type.
+    Typed,
+    /// A position the aggregation-placement rules answer first: an
+    /// aggregate anywhere in the operand defers to them.
+    PlacementsOwn,
+}
+
+impl AggregateOperands {
+    /// Whether this position defers `expr` to the aggregation-placement
+    /// rules: an aggregate anywhere in it, in a position they own; never
+    /// in a projection item, which types its aggregates.
+    pub(super) fn defers_to_placements(self, expr: &Expr) -> bool {
+        match self {
+            Self::Typed => false,
+            Self::PlacementsOwn => contains_aggregation_anywhere(expr),
+        }
+    }
+}
+
+/// The aggregate contract's arity rejection, by class — the one mapping
+/// both the single-input arity check below and the boolean-position
+/// policy (a short-handed percentile pair, an eval-site check the
+/// absorbing-constant fold would otherwise skip) answer through.
+pub(super) fn aggregate_arity_rejection(
+    arity: AggregateArity,
+    name: &str,
+    got: usize,
+) -> EngineError {
+    match arity {
+        AggregateArity::SingleInput => arity_rejection(name, got),
+        AggregateArity::PercentilePair => {
+            EngineError::semantic(ErrorKind::TypeError, arity.rejection(name, got))
+        }
+    }
 }
 
 /// The one front-channel construction of the single-input arity
@@ -164,7 +250,7 @@ fn arity_rejection(name: &str, got: usize) -> EngineError {
 }
 
 /// Check the arity of single-input aggregation calls (LABS-276): any
-/// aggregate in [`SINGLE_INPUT_AGGREGATES`] with an arity other than the
+/// aggregate in [`crate::agg::SINGLE_INPUT_AGGREGATES`] with an arity other than the
 /// class contract's is a semantic `InvalidNumberOfArguments` error (Neo4j
 /// 42I13 shape: it names the function and its signature) instead of
 /// silently aggregating the constant 1 per row. Rides the shared
@@ -174,18 +260,15 @@ fn arity_rejection(name: &str, got: usize) -> EngineError {
 /// executor's backstop enforces: `count` stays out (the parser's keyword
 /// path already guarantees its arity) and the percentiles keep their own
 /// two-argument call-site check — exactly the split
-/// [`SINGLE_INPUT_AGGREGATES`] derives from the contract.
+/// [`crate::agg::SINGLE_INPUT_AGGREGATES`] derives from the contract.
 fn check_aggregate_arity(expr: &Expr) -> Result<(), EngineError> {
     check_agg_calls(expr, |fc| {
-        let canonical = fc
-            .name
-            .with_str(|n| crate::agg::canonical_agg_name(&n.to_ascii_lowercase()).to_string());
-        if SINGLE_INPUT_AGGREGATES.contains(&canonical.as_str())
-            && fc.args.len() != AggregateArity::SingleInput.required()
-        {
-            return Err(fc.name.with_str(|n| arity_rejection(n, fc.args.len())));
+        match crate::agg::misshapen_aggregate(fc).map(|kind| kind.arity()) {
+            Some(arity @ AggregateArity::SingleInput) => Err(fc
+                .name
+                .with_str(|n| aggregate_arity_rejection(arity, n, fc.args.len()))),
+            _ => Ok(()),
         }
-        Ok(())
     })
 }
 
@@ -208,35 +291,26 @@ fn check_clause_aggregate_arity(
         .try_for_each(check_aggregate_arity)
 }
 
-/// Check if an expression contains a non-deterministic function call like
-/// rand(). Rides the shared walker with an edge filter that reproduces the
-/// historical reach exactly: any function call's arguments, plus the
-/// module's [`agg_enter_child`] vocabulary — everything else (subscripts,
-/// list literals, comprehensions, …) hides its contents from this check,
-/// as it always has. `pub(super)`: the CALL subquery's `DISJOINT BY` keys
-/// reuse it (CIP-260 determinism rule).
-pub(super) fn contains_non_deterministic(expr: &Expr) -> bool {
-    let mut found = false;
-    let mut visit = |node: &Expr| {
-        found |= matches!(node, Expr::FunctionCall(fc)
-            if matches!(fc.name.with_str(str::to_lowercase).as_str(), "rand" | "randomuuid"));
-        Ok(())
-    };
-    // Delta over [`agg_enter_child`]: this check also descends into any
-    // function call's arguments; everything else is the shared vocabulary.
-    let enter_child = |parent: &Expr, child: &Expr| match parent {
-        Expr::FunctionCall(_) => true,
-        _ => agg_enter_child(parent, child),
-    };
-    // Infallible here: the visitor never fails, and every caller runs after
-    // the whole-tree depth cap, so the walker's own cap cannot fire on
-    // these trees (the hand-rolled recursion would have overflowed instead).
-    let result = walk_expr_with(expr, &mut visit, enter_child, SubqueryDescent::Opaque);
-    debug_assert!(
-        result.is_ok(),
-        "contains_non_deterministic walked a tree that already passed the depth cap"
-    );
-    found
+/// The aggregate-argument nondeterminism probe — this module's
+/// specialization of the shared call-find walk
+/// ([`crate::ast::tree::contains_call_matching`]): the module's child
+/// vocabulary ([`agg_enter_child`]) plus every function call's arguments
+/// (a nondeterministic call hidden in an argument is as rejected as a
+/// bare one — the historical delta), over core's aggregate-argument pair
+/// ([`is_aggregate_nondeterministic`](relate_core::is_aggregate_nondeterministic)
+/// — the reference engine's `rand`/`randomUUID` pair, probed live
+/// 2026-12-03: its `count(timestamp())` and `count(uuid())` answer 1, so
+/// the pair stays narrower than the statement-volatile row). Rides the
+/// one `expr_contains` scaffolding — the visited-flag find-walk and the
+/// depth-cap invariant are the walker's, never spelled here.
+fn contains_aggregate_nondeterministic_call(expr: &Expr) -> bool {
+    contains_call_matching(
+        expr,
+        |parent, child| {
+            matches!(&parent.kind, ExprKind::FunctionCall(_)) || agg_enter_child(parent, child)
+        },
+        relate_core::is_aggregate_nondeterministic,
+    )
 }
 
 /// Collect variables from the non-aggregation parts of an expression.
@@ -247,16 +321,16 @@ pub(super) fn contains_non_deterministic(expr: &Expr) -> bool {
 /// static index but not its slice bounds.
 fn collect_non_agg_variables(expr: &Expr, vars: &mut IdentHashSet<SmallName>) {
     let mut visit = |node: &Expr| {
-        if let Expr::Variable(v) = node {
+        if let ExprKind::Variable(v) = &node.kind {
             vars.insert(v.clone());
         }
         Ok(())
     };
     // Deltas over [`agg_enter_child`] (the fn doc above gives the
     // semantics of each).
-    let enter_child = |parent: &Expr, child: &Expr| match parent {
-        Expr::FunctionCall(fc) => !fc.name.with_str(is_aggregation_fn),
-        Expr::Subscript(s) => {
+    let enter_child = |parent: &Expr, child: &Expr| match &parent.kind {
+        ExprKind::FunctionCall(fc) => !fc.name.with_str(is_aggregation_fn),
+        ExprKind::Subscript(s) => {
             std::ptr::eq(child, &s.expr) || s.index.as_ref().is_some_and(|i| std::ptr::eq(child, i))
         }
         _ => agg_enter_child(parent, child),
@@ -283,7 +357,7 @@ fn collect_non_agg_variables(expr: &Expr, vars: &mut IdentHashSet<SmallName>) {
 /// spelling invents or loses a column.
 ///
 /// The `RETURN *` / `WITH *` (and the `ALL` spelling) item projects the
-/// incoming scope rather than an expression — its `Expr::Star` is a
+/// incoming scope rather than an expression — its `ExprKind::Star` is a
 /// marker, never a value being compared — so it never answers the item
 /// question. Deciding that here keeps every caller star-agnostic.
 fn is_projected_item(items: &[ReturnItem], expr: &Expr) -> bool {
@@ -311,15 +385,13 @@ fn ambiguous_aggregation_error() -> EngineError {
 fn check_projection_items(
     items: &[ReturnItem],
     grouping_key_exprs: &[&Expr],
+    value_consts: &IdentHashSet<SmallName>,
 ) -> Result<(), EngineError> {
-    let keys = GroupingKeys::new(grouping_key_exprs);
+    let keys = GroupingKeys::new(grouping_key_exprs).with_aliases(value_consts.iter().cloned());
     for item in items {
-        check_nested_aggregation(&item.expr)?;
+        check_nested_aggregation_in_items(std::slice::from_ref(item))?;
         check_non_constant_in_aggregation(&item.expr)?;
 
-        // Ambiguous aggregation: the variable-coverage gate
-        // (`is_ambiguous_aggregation`); the leaf-shape discipline over the
-        // covered variables is the planner's (`check_item_grouping`).
         if is_ambiguous_aggregation(&item.expr, &keys) {
             return Err(ambiguous_aggregation_error());
         }
@@ -372,46 +444,37 @@ fn projection_parts(clause: &Clause) -> Option<ProjectionParts<'_>> {
 ///   the battery's validate_order_by_aggregation, which runs before this
 ///   validator (one owner for that policy)
 /// - Undefined variables in ORDER BY aggregation expressions
+/// - Nested aggregation in the statement bodies the clause loop cannot
+///   see — a `CALL { … }` subquery body, a `WHEN`/`ELSE` arm, a UNION arm
+///   beyond the head, a NEXT stage, an `EXISTS`/`COUNT`/`COLLECT { … }`
+///   subquery body — through the one whole-tree pass ([`nesting`]);
+///   the scope-sensitive checks remain top-level-only
 ///
 pub fn validate_aggregation_semantics(stmt: &Statement) -> Result<(), EngineError> {
+    // The statement's VALUE-constant names through the one derivation
+    // over the canonical traversal — this pass keeps no duplicate policy
+    // of its own (the type pass's admission owns that).
+    let mut value_consts: IdentHashSet<SmallName> = IdentHashSet::default();
+    StmtRef::Real(stmt).extend_value_def_names(&mut value_consts);
     let mut scope: IdentHashSet<SmallName> = IdentHashSet::default();
 
     for clause in &stmt.clauses {
-        // Both projection kinds run one check sequence (LABS-665) over the
-        // incoming scope: the item checks, then the clause-level ORDER BY
-        // policy.
         if let Some(parts) = projection_parts(clause) {
             check_grouping_element_aliases(parts.group_by, parts.items)?;
-            // Collect grouping key expressions once for the clause
-            // (explicit GROUP BY keys when present, otherwise the
-            // non-aggregation items); the item checks and the ORDER BY
-            // check share them.
             let grouping_key_exprs = grouping_key_exprs(parts.group_by, parts.items);
-            check_projection_items(parts.items, &grouping_key_exprs)?;
+            check_projection_items(parts.items, &grouping_key_exprs, &value_consts)?;
             check_clause_aggregate_arity(parts.items, &grouping_key_exprs, parts.order_by)?;
 
-            // No local no-aggregation ORDER BY re-check: the battery's
-            // validate_order_by_aggregation (which runs at validate
-            // time, before lowering calls this validator, lower/mod.rs)
-            // already rejects it with the identical predicate —
-            // including the DISTINCT and explicit GROUP BY exemptions
-            // (ADR-0453) — one owner for the policy.
-            order_by::check_projection_subclauses(&parts, &grouping_key_exprs, &scope)?;
+            order_by::check_projection_subclauses(
+                &parts,
+                &grouping_key_exprs,
+                &scope,
+                &value_consts,
+            )?;
         }
-        // Every clause advances the scope through the one scope-lifecycle
-        // fold (LABS-518) — the same canonical WITH star rule every other
-        // scope walk applies (a `*` item carries the incoming scope
-        // through and every explicit item lands), with a RETURN
-        // introducing nothing (a no-op advance). Every binding kind joins
-        // the scope exactly like every other: a CALL-procedure's yields,
-        // a MERGE's pattern variables, a `CALL { }` subquery's exports.
-        // This scope is what a DISTINCT/aggregating projection's
-        // subclause checks resolve a `*` item against, so a clause kind
-        // the fold drops made `WITH DISTINCT * WHERE <binding>` fail with
-        // `variable not defined` while its MATCH-sourced twin passed.
         crate::call_scope::advance_scope(&mut scope, clause);
     }
-    Ok(())
+    check_nested_aggregation_in_statement_tree(stmt)
 }
 
 /// The family's shared test entry: parse and run the full driver — the
@@ -454,8 +517,8 @@ fn grouping_key_exprs<'a>(
                 // `check_grouping_element_aliases` read, so both spellings
                 // group identically.
                 let k = unparen(k);
-                match k {
-                    Expr::Variable(name) => items
+                match &k.kind {
+                    ExprKind::Variable(name) => items
                         .iter()
                         .find(|i| is_aliased(i, name))
                         .map(|i| &i.expr)
@@ -521,7 +584,7 @@ fn check_grouping_element_aliases(
         let key = unparen(key);
         // A bare variable naming an alias is the valid form (it resolves to
         // the item expression).
-        if matches!(key, Expr::Variable(_)) {
+        if matches!(&key.kind, ExprKind::Variable(_)) {
             continue;
         }
         let mut key_vars = IdentHashSet::default();
@@ -582,7 +645,7 @@ fn projection_item_expr<'a>(items: &'a [ReturnItem], name: &SmallName) -> Option
         .find(|item| {
             is_aliased(item, name)
                 || (item.alias.is_none()
-                    && matches!(effective_expr(item), Expr::Variable(v) if v == name))
+                    && matches!(&effective_expr(item).kind, ExprKind::Variable(v) if v == name))
         })
         .map(effective_expr)
 }

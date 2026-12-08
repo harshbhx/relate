@@ -9,12 +9,12 @@
 
 use crate::graph_values::{Node, Path, Point, Relationship};
 use crate::temporal_values::{
-    date_to_py, datetime_to_py, localdatetime_to_py, stdlib_lossless, time_to_py, Duration,
-    Temporal, TemporalParts,
+    date_to_py, datetime_to_py, localdatetime_to_py, stdlib_lossless, stdlib_year, time_to_py,
+    Duration, Temporal, TemporalParts,
 };
 use crate::vector_values::Vector;
 use crate::walk::Walk;
-use chrono::{FixedOffset, NaiveDate, NaiveTime, TimeZone, Timelike};
+use chrono::{Datelike, FixedOffset, NaiveDate, NaiveTime, TimeZone, Timelike};
 use indexmap::IndexMap;
 use pyo3::exceptions::{PyOverflowError, PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
@@ -148,6 +148,13 @@ fn temporal_render(val: &CypherValue) -> PyResult<(String, &'static str)> {
     }
 }
 
+/// The engine's canonical ISO text of `val` as a Python `str`: the crossing
+/// for a year the stdlib cannot hold.
+fn iso_str_to_py(py: Python<'_>, val: &CypherValue) -> PyResult<Py<PyAny>> {
+    let (text, _) = temporal_render(val)?;
+    Ok(text.into_pyobject(py)?.into_any().unbind())
+}
+
 /// Build the rich [`Temporal`] that carries the full fidelity of `val`.
 fn rich_temporal(py: Python<'_>, parts: TemporalParts, val: &CypherValue) -> PyResult<Py<PyAny>> {
     let (text, kind) = temporal_render(val)?;
@@ -155,9 +162,15 @@ fn rich_temporal(py: Python<'_>, parts: TemporalParts, val: &CypherValue) -> PyR
 }
 
 /// Convert a temporal [`CypherValue`]: its stdlib counterpart when that is
-/// lossless, [`Temporal`] when it is not.
+/// lossless, [`Temporal`] when it is not. A year outside the stdlib's
+/// `1..=9999` (`datetime.MINYEAR..=MAXYEAR`) crosses as the engine's ISO
+/// string — the same spelling the engine bridge uses for a year past
+/// chrono's range, so every far year crosses one way.
 fn temporal_to_py(py: Python<'_>, val: &CypherValue) -> PyResult<Py<PyAny>> {
     match val {
+        CypherValue::Date(d) if !stdlib_year(d.year()) => iso_str_to_py(py, val),
+        CypherValue::DateTime(dt, _) if !stdlib_year(dt.year()) => iso_str_to_py(py, val),
+        CypherValue::LocalDateTime(ndt) if !stdlib_year(ndt.year()) => iso_str_to_py(py, val),
         CypherValue::Date(d) => date_to_py(py, d),
         CypherValue::Time(t, off) => {
             if stdlib_lossless(t.nanosecond()) {
@@ -174,12 +187,14 @@ fn temporal_to_py(py: Python<'_>, val: &CypherValue) -> PyResult<Py<PyAny>> {
             }
         }
         // A stdlib `datetime.datetime` has a fixed offset but no place for
-        // an IANA zone name — the engine's own classifier decides: `zone_region`
-        // answers `Some` only for an IANA region, so the offset-only spellings
-        // the engine also stores (`Z`, `UTC`, `+01:00`, and nothing at all)
-        // stay lossless, exactly as the engine's renderer treats them. The
-        // decision is read off the value's own fields, never off its rendered
-        // text.
+        // a named-zone id — the engine's own classifier decides:
+        // `zone_region` answers `Some` for a named zone (an IANA region
+        // or a `UTC`/`GMT`-prefixed zone), so the value keeps its id and
+        // crosses as the rich `Temporal`; the offset-only spellings the
+        // engine also stores (`Z`, `+01:00`, and nothing at all) stay
+        // lossless stdlib values, exactly as the engine's renderer treats
+        // them. The decision is read off the value's own fields, never off
+        // its rendered text.
         CypherValue::DateTime(dt, zone) => {
             if stdlib_lossless(dt.nanosecond()) && zone_region(zone.as_deref()).is_none() {
                 datetime_to_py(py, dt)

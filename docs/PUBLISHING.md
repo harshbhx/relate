@@ -163,8 +163,13 @@ artifact landed on that first release:
   packages and package versions*, glob `Relate.Net` — the environment field
   is what makes a token minted outside `release` unusable, and the workflow
   file is what makes a *chained* release call unusable: that call's OIDC
-  token names `release.yml`, so the `nuget` leg publishes by **direct
-  dispatch** (`-f nuget=true`), like the OIDC legs above. The repository
+  token names `release.yml`, so this policy serves the **direct-dispatch**
+  recovery arm (`-f nuget=true`). ADR-0785: the release publishes NuGet from
+  its own inline `publish-nuget` job under a **second policy** — same
+  owner, publisher, scopes and glob, workflow `release.yml`, environment
+  `release` — registered once on nuget.org
+  (https://www.nuget.org/account/trustedpublishing); until it exists the job
+  fails closed at the token exchange. The repository
   secret `NUGET_USER` carries the owning account's nuget.org profile name
   (never an email); there is no API key to store or rotate. Validate the
   policy match before a real publish with `-f nuget=true -f
@@ -328,6 +333,22 @@ and uploads with a Central Portal token, both stored as secrets in the
    The deployment publishes itself once Central validates it
    (`autoPublish=true`, ADR-0630) — no Portal button; a failed
    validation fails the job. Published versions are immutable.
+
+   **A tag whose jars are already on Central but whose Android AAR is
+   missing** (the jars deploy first in the job, the AAR publishes
+   second — a failure in between publishes the jars and loses the AAR)
+   is recovered with the AAR-only arm (ADR-0828):
+
+   ```sh
+   gh workflow run publish-registries.yml -f tag=vX.Y.Z \
+     -f npm=false -f pypi=false -f crates-io=false -f maven-aar-only=true
+   ```
+
+   It builds and signs the Java client without re-deploying the jars
+   (a duplicate version fails Central's validation after minting a dead
+   deployment), and publishes the AAR with the publisher scripts from
+   the dispatching commit — the project still comes from the tag, so a
+   publisher bug fixed after the tag still reaches the recovery.
 
    **If the signing key or the Portal token is ever suspected leaked:
    rotate both, publish after.** A new Portal token is a one-liner

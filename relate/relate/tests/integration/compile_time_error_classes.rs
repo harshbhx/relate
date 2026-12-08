@@ -11,7 +11,7 @@
 
 use crate::common;
 
-use common::{assert_ce_rejection, connection, error_class_literal, scalar};
+use common::{assert_ce_rejection, connection, error_class_literal, refused_literal, scalar};
 
 const SYNTAX: &str = "SyntaxError";
 
@@ -106,12 +106,24 @@ fn static_statement_shape_rejections_are_syntax_errors() {
 
 /// A literal temporal construction failure takes the *construction error's*
 /// class: a text that cannot be parsed is the compile-time SyntaxError, while
-/// an out-of-range zone offset is live Neo4j's ArgumentError.
+/// an out-of-range zone offset is live Neo4j's ArgumentError. A bracketed
+/// `GMT`/`UTC` zone carrying an offset tail names no zone region and rejects
+/// as the SyntaxError class, whether the failure is the region parse's
+/// unparsed remainder or the literal's whole-text match; a bracketed numeric
+/// offset (`[+02:00]`, `[+02]`) names none either.
 #[test]
 fn literal_temporal_failures_keep_their_class() {
     let mut conn = connection();
     for (query, class) in [
         ("RETURN date('2022-1') AS x", SYNTAX),
+        ("RETURN datetime('2024-02-29T10:15[GMT+2]') AS x", SYNTAX),
+        (
+            "RETURN datetime('2024-02-29T10:15[UTC+02:00]') AS x",
+            SYNTAX,
+        ),
+        ("RETURN datetime('2024-02-29T10:15[+02:00]') AS x", SYNTAX),
+        ("RETURN datetime('2024-02-29T10:15[+02]') AS x", SYNTAX),
+        ("RETURN time('10:15[+02:00]') AS x", SYNTAX),
         (
             "RETURN datetime('2018-04-01T12:45:45+45') AS x",
             "ArgumentError",
@@ -146,12 +158,15 @@ fn row_time_type_faults_stay_type_errors() {
 }
 
 /// A temporal value on the right of `IN` is the compile-time type mismatch:
-/// the temporal constructor family's declared result domain is one temporal
-/// value or null, never a list, so live Neo4j 2026.11 (Cypher 25) rejects
-/// `1 IN date('2024-02-29')` during semantic analysis (`expected List<T> but
-/// was Date`) instead of answering it per row. The same analysis reports the
-/// literal non-list right operands (`1 IN 2`, `1 IN 'abc'`) — one family,
-/// one class.
+/// the temporal-returning builtin family's declared result domain is one
+/// temporal value or null, never a list, so live Neo4j 2026.11 (Cypher 25)
+/// rejects `1 IN date('2024-02-29')` during semantic analysis (`expected
+/// List<T> but was Date`) instead of answering it per row. The same
+/// analysis reports the literal non-list right operands (`1 IN 2`,
+/// `1 IN 'abc'`) — one family, one class. The family's accessor half
+/// (REL8-2761): the clock spellings, `duration.between` and its
+/// siblings, the epoch and truncate spellings, reject with their
+/// constructor siblings.
 #[test]
 fn temporal_and_literal_in_right_operands_are_syntax_errors() {
     let mut conn = connection();
@@ -180,6 +195,21 @@ fn temporal_and_literal_in_right_operands_are_syntax_errors() {
             "RETURN 1 IN date({timezone: 'UTC'}) AS c",
             "clock-map argument",
         ),
+        // The accessor spellings (REL8-2761).
+        ("RETURN 1 IN date.realtime() AS c", "date.realtime"),
+        (
+            "RETURN 1 IN datetime.fromepoch(0, 0) AS c",
+            "datetime.fromepoch",
+        ),
+        (
+            "RETURN 1 IN duration.between(date('2024-01-01'), date('2024-02-01')) AS c",
+            "duration.between",
+        ),
+        (
+            "RETURN 1 IN duration.inMonths(date('2024-01-01'), date('2024-02-01')) AS c",
+            "duration.inMonths",
+        ),
+        ("RETURN 1 IN date.truncate('year') AS c", "date.truncate"),
         ("RETURN 1 IN 2 AS c", "integer literal"),
         ("RETURN 1 IN 'abc' AS c", "string literal"),
     ] {
@@ -188,6 +218,33 @@ fn temporal_and_literal_in_right_operands_are_syntax_errors() {
             SYNTAX,
             "{family}: `{query}`"
         );
+    }
+}
+
+/// Unary `-` reads a number: a temporal-returning builtin call is the
+/// compile-time mismatch — live Neo4j 2026.11 (Cypher 25) reports
+/// `Type mismatch: expected Float or Integer but was <Kind>` during
+/// semantic analysis, every temporal kind alike (the rule rejects the
+/// whole declared domain, like its `IN`/boolean siblings) — while a
+/// temporal value that reaches the negation per row (through a variable
+/// or a subscript) keeps the runtime TypeError class, the split the
+/// boolean-operand and `IN` rows above pin. The family's pinned sentence
+/// and its answer-preservation rows live in `unary_minus_duration.rs`.
+#[test]
+fn temporal_negation_is_a_syntax_error_and_its_row_shapes_stay_type_errors() {
+    let mut conn = connection();
+    for (query, class) in [
+        ("RETURN -duration('P1D') AS c", SYNTAX),
+        (
+            "RETURN -duration.between(date('2024-01-01'), date('2024-02-01')) AS c",
+            SYNTAX,
+        ),
+        ("RETURN -date('2024-01-01') AS c", SYNTAX),
+        ("RETURN -datetime('2024-02-29T10:15') AS c", SYNTAX),
+        ("WITH duration('P1D') AS d RETURN -d AS c", "TypeError"),
+        ("RETURN -[duration('P1D')][0] AS c", "TypeError"),
+    ] {
+        assert_eq!(error_class_literal(&mut conn, query), class, "`{query}`");
     }
 }
 
@@ -212,8 +269,8 @@ fn list_and_null_in_right_operands_stay_answers() {
     }
 }
 
-/// A temporal constructor in a boolean-operator operand position is the
-/// compile-time type mismatch — the boolean-operator half of the same
+/// A temporal-returning builtin in a boolean-operator operand position is
+/// the compile-time type mismatch — the boolean-operator half of the same
 /// declared-result-domain fact the `IN` rows above read: one temporal
 /// value or null is never a boolean, so live Neo4j 2026.11 (Cypher 25)
 /// rejects `date('2024-02-29') OR true` during semantic analysis
@@ -222,7 +279,7 @@ fn list_and_null_in_right_operands_stay_answers() {
 /// every boolean operator; the shapes that failed at runtime before the
 /// rule existed (`OR false`, `AND true`, `NOT`, `XOR`) fail one phase
 /// earlier now, under the compile-time class live reports for all of
-/// them.
+/// them. The accessor spellings (REL8-2761) read the same class.
 #[test]
 fn temporal_boolean_operator_operands_are_syntax_errors() {
     let mut conn = connection();
@@ -241,6 +298,12 @@ fn temporal_boolean_operator_operands_are_syntax_errors() {
             "RETURN date({timezone: 'UTC'}) OR true AS c",
             "clock-map argument",
         ),
+        // The accessor spellings (REL8-2761).
+        ("RETURN date.realtime() OR true AS c", "date.realtime"),
+        (
+            "RETURN duration.between(date('2024-01-01'), date('2024-02-01')) OR true AS c",
+            "duration.between",
+        ),
         (
             "WITH 1 AS x WHERE true OR date('2024-01-01') RETURN x",
             "where operand",
@@ -248,6 +311,10 @@ fn temporal_boolean_operator_operands_are_syntax_errors() {
         // The bare WHERE root: the same compile-time class its nested
         // forms get (the pre-fix engine's runtime TypeError moved here).
         ("MATCH (n) WHERE date('2024-01-01') RETURN n", "where root"),
+        (
+            "MATCH (n) WHERE date.realtime() RETURN n",
+            "clock where root",
+        ),
         (
             "WITH 1 AS x WHERE date('2024-01-01') RETURN x",
             "with where root",
@@ -265,22 +332,29 @@ fn temporal_boolean_operator_operands_are_syntax_errors() {
     }
 }
 
-/// The rule's per-row half: a temporal value that reaches a boolean
-/// operator through a *variable* keeps the runtime TypeError — the type
-/// is only decided per row, so the deprecated fold may still skip it
-/// next to the absorbing constant, but a shape that must evaluate the
-/// operand keeps the executor's runtime rejection.
+/// The rule's variable-bound half: a temporal value that reaches a
+/// boolean operator through a *variable* is statically known through its
+/// binding, so it rejects during semantic analysis like the direct call
+/// — live 2026.10.2 (probed 2026-12-04) answers `UNWIND [date(…)] AS d
+/// RETURN d OR false` with the compile-time `Type mismatch: expected
+/// Boolean but was Date`; the pre-scope-pass engine answered it at
+/// runtime only.
 #[test]
-fn variable_bound_temporal_boolean_operands_keep_the_runtime_class() {
+fn variable_bound_temporal_boolean_operands_reject_at_compile_time_too() {
     let mut conn = connection();
     assert_eq!(
         error_class_literal(
             &mut conn,
             "UNWIND [date('2024-01-01')] AS d RETURN d OR false AS c"
         ),
-        "TypeError",
-        "the operand must be evaluated, so the rejection is the runtime one"
+        SYNTAX,
+        "the operand is statically known through its binding"
     );
+    let error = conn
+        .query("UNWIND [date('2024-01-01')] AS d RETURN d OR false AS c")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("expected Boolean but was Date"), "{error}");
 }
 
 /// A statically-known STRING operand under a range subscript is the
@@ -332,4 +406,47 @@ fn list_null_and_row_decided_range_subscripts_stay_answers() {
     ] {
         assert_eq!(scalar(&mut conn, query), expected, "`{query}`");
     }
+}
+
+/// A list comprehension in a boolean position is the reference server's
+/// own compile-time coercion refusal (live Neo4j 2026.11, Cypher 25:
+/// "Coercion of list to boolean is not allowed. Please use
+/// `NOT isEmpty(...)` instead.") — one class row per boolean position
+/// the front end's policy covers, the code and GQLSTATUS pinned once on
+/// the finding's shape. The sentence pins live with the position
+/// coverage (`predicate_list_coercion.rs`, `boolean_operand_types.rs`).
+#[test]
+fn list_comprehension_boolean_positions_are_syntax_errors() {
+    let mut conn = connection();
+    for (query, family) in [
+        (
+            "MATCH (n:Person) WHERE [x IN n.tags | 1] RETURN n.name",
+            "where root",
+        ),
+        ("RETURN NOT [x IN [1, 2] | x] AS c", "not operand"),
+        (
+            "RETURN [x IN [1, 2] | x] OR true AS c",
+            "absorbing or operand",
+        ),
+        (
+            "RETURN allReduce(acc = 0, x IN [1, 2] | acc + x, [y IN [1] | y]) AS r",
+            "allReduce predicate",
+        ),
+    ] {
+        assert_eq!(
+            error_class_literal(&mut conn, query),
+            SYNTAX,
+            "{family}: `{query}`"
+        );
+    }
+    let error = refused_literal(
+        &mut conn,
+        "MATCH (n:Person) WHERE [x IN n.tags | 1] RETURN n.name",
+    );
+    let info = relate::error_info(&error);
+    assert_eq!(
+        info.neo4j_code, "Neo.ClientError.Statement.SyntaxError",
+        "{error}"
+    );
+    assert_eq!(info.gql_status, "42N06", "{error}");
 }

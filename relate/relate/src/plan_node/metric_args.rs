@@ -148,7 +148,8 @@ fn put_start(args: &mut BTreeMap<String, Value>, start: Option<relate_executor::
 }
 
 /// LABS-1117: which rung served the clause's MATCH walk — the chain,
-/// the hub-star, the frontier-NFA rung, or the per-row walker.
+/// the hub-star, the frontier-NFA rung, the shortest-path route, or the
+/// per-row walker.
 /// Emitted only when a rung served the clause, with the metric set;
 /// the chain's hop count rides beside it.
 fn put_kernel(args: &mut BTreeMap<String, Value>, kernel: Option<relate_executor::KernelRung>) {
@@ -265,7 +266,7 @@ fn put_hash_join(args: &mut BTreeMap<String, Value>, metrics: &ClauseMetrics) {
     }
 }
 
-/// Vector scans by serving path (ADR-0705) — emitted as a group only when a
+/// Vector scans by serving path (ADR-0424) — emitted as a group only when a
 /// scan ran on the clause, so a zero count of one path still names the other.
 fn put_vector_scan(args: &mut BTreeMap<String, Value>, metrics: &ClauseMetrics) {
     let scans = metrics.vector_scan;
@@ -273,7 +274,7 @@ fn put_vector_scan(args: &mut BTreeMap<String, Value>, metrics: &ClauseMetrics) 
         put_group_values(
             args,
             plan_keys::VECTOR_SCAN_GROUP_KEYS,
-            [scans.matrix, scans.value_scan],
+            [scans.value_scan, scans.companion],
         );
     }
 }

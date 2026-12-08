@@ -23,6 +23,7 @@ fn scope_bearing_variants_read_the_graph_and_match_children_skip_set() {
         is_shortest_path_function: false,
     };
     let query = || crate::Query {
+        value_defs: vec![],
         parts: vec![],
         union_all: vec![],
         next: None,
@@ -58,6 +59,7 @@ fn map_children_visits_every_traversable_subtree() {
     // must reach every one, not just Unary/Binary/Function.
     let marker = Expr::Variable("marker".into());
     let expr = Expr::Case {
+        operand: Some(Box::new(Expr::List(vec![marker.clone()]))),
         when_then: vec![(
             Expr::List(vec![marker.clone()]),
             Expr::List(vec![marker.clone()]),
@@ -256,6 +258,32 @@ fn expr_vars_collects_map_projection_variable_items() {
 }
 
 #[test]
+fn single_var_probes_answer_over_the_one_fold() {
+    // `single_var_of`: the sole variable, or `None` for zero and for two
+    // or more distinct variables.
+    assert_eq!(single_var_of(&var("x")), Some("x".into()));
+    assert_eq!(single_var_of(&Expr::List(vec![])), None);
+    let two = Expr::Binary {
+        op: crate::BinaryOp::Add,
+        left: Box::new(var("x")),
+        right: Box::new(var("y")),
+    };
+    assert_eq!(single_var_of(&two), None);
+    let same_twice = Expr::List(vec![var("x"), var("x")]);
+    assert_eq!(single_var_of(&same_twice), Some("x".into()));
+    // `single_var_of_besides` with a membership-excluded name: the same
+    // probe over every variable but `skip` — the skipped name alone
+    // contributing nothing.
+    let skip: SmallName = "x".into();
+    let but_skip = |name: &SmallName| name == &skip;
+    assert_eq!(single_var_of_besides(&two, but_skip), Some("y".into()));
+    assert_eq!(single_var_of_besides(&var("x"), but_skip), None);
+    assert_eq!(single_var_of_besides(&same_twice, but_skip), None);
+    let x_and_y = Expr::List(vec![var("x"), var("y")]);
+    assert_eq!(single_var_of_besides(&x_and_y, but_skip), Some("y".into()));
+}
+
+#[test]
 fn needs_gpm_is_the_single_shared_predicate() {
     let node = || NodePattern {
         variable: None,
@@ -398,7 +426,9 @@ fn references_any_treats_a_subquery_body_as_opaque() {
     use std::collections::HashSet;
 
     let query = crate::Query {
+        value_defs: Vec::new(),
         parts: vec![crate::SingleQuery {
+            value_defs: Vec::new(),
             clauses: vec![Clause::Return {
                 distinct: false,
                 group_by: None,
@@ -623,26 +653,7 @@ fn deeply_nested_subquery_bodies_contain_in_one_pass() {
     // cancel token is polled. 40 levels deep, driven through
     // `Expr::contains_deep` itself: the recursive form would still be
     // expanding long after these asserts.
-    let count_subquery = |body: Expr| Expr::CountSubquery {
-        query: crate::Query {
-            parts: vec![crate::SingleQuery {
-                clauses: vec![crate::Clause::Return {
-                    distinct: false,
-                    group_by: None,
-                    items: vec![crate::Projection {
-                        expr: body,
-                        alias: Some("xs".into()),
-                        source_text: None,
-                    }],
-                    order: vec![],
-                    skip: None,
-                    limit: None,
-                }],
-            }],
-            union_all: vec![],
-            next: None,
-        },
-    };
+    use crate::body_descent_fixtures::count_subquery;
     let mut body = var("x");
     for _ in 0..40 {
         body = count_subquery(body);

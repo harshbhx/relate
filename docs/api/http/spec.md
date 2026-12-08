@@ -251,7 +251,7 @@ CORS behavior:
   when that origin is allowlisted, and no such header otherwise (a 403 for
   a non-allowlisted origin stays unreadable by the browser).
 - `OPTIONS` on any route is a preflight: **204**, unauthenticated and
-  body-free, with `Access-Control-Allow-Methods: GET, POST, OPTIONS` and
+  body-free, with `Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS` and
   `Access-Control-Allow-Headers: Authorization, Content-Type, sentry-trace, baggage`, plus the
   ACAO echo when the origin is allowlisted.
 
@@ -293,9 +293,15 @@ Transactions are the engine's real explicit transactions (ADR-0028) —
 commit persists, rollback discards. There is no cross-server affinity
 (`tx_host` is omitted).
 `accessMode: "READ"` is honored on tx routes: write and schema
-statements are rejected (classified through `EXPLAIN`) and the
+statements are rejected (classified through `Connection::classify`
+(ADR-0773) on the
+statement as sent, its parameters bound, never executed by the guard — a
+`PROFILE`-prefixed
+write is rejected as the write it wraps) and the
 transaction stays open for the client to close; it is still ignored on
-the auto-commit route (a documented charter exclusion). A failing begin
+the auto-commit route (a documented charter exclusion). A syntax error
+quotes the statement as sent, with the caret at the caller's own column —
+the same text the CLI reports for it. A failing begin
 statement rolls the fresh transaction back instead of leaking it.
 
 ### Statement timeout (ADR-0692)
@@ -745,10 +751,12 @@ de-chunk the frames first, and inflate when gzip was negotiated.
   traversal-rung entries on a `MATCH` operator (`PatternEngine`, the
   store's `RELATE_PATTERN_ENGINE` mode; and on a PROFILE tree the served
   clause's `KernelRung` — `chain` with `KernelHops`, `hub-star`,
-  `frontier-nfa`, or `walker`), the ADR-0705 vector-scan entries on an
-  operator that ran a vector similarity scan (`VectorScanMatrix` and
-  `VectorScanValue` together: the scans the packed matrix and the
-  `Value` sweep each served), and on the root the
+  `frontier-nfa`, `shortest-route`, or `walker`), the ADR-0424 vector-scan entries on an
+  operator that ran a vector similarity scan (`VectorScanValue` and
+  `VectorScanCompanion` together: the scans the exact `Value` sweep and the
+  binary companion each served — the companion's ids are approximate and its
+  scores exact, recall set by the expansion factor, ADR-0801; the packed
+  matrix was deleted, ADR-0786), and on the root the
   Neo4j-facing args (`version`, `planner*`, `runtime*`, `Memory`,
   `GlobalMemory`, `string-representation`). The metric fields above are
   projected from the same values, so both carry the metric (Neo4j's own

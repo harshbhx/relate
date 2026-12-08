@@ -17,6 +17,7 @@ mod admission;
 mod cache;
 mod columns;
 mod outcome;
+mod plan;
 mod render;
 mod reservation;
 mod staged;
@@ -25,7 +26,6 @@ mod stream;
 mod txn;
 mod worker;
 
-use cache::CacheUse;
 pub use outcome::{Executed, ExecutionFailure};
 pub use stream::StreamEvent;
 use txn::OpenTxn;
@@ -172,6 +172,21 @@ pub(crate) fn parse_session_namespace(name: &str) -> Result<Namespace> {
     Namespace::parse(name).ok_or_else(|| ce_messages::database_does_not_exist(name))
 }
 
+/// Whether `error` is a retryable resource refusal (ADR-0333): the work
+/// never ran or only read, so an explicit transaction that met it stays
+/// open and the statement or commit may be retried. The one home of the
+/// classification — the statement epilogue and the commit's re-check both
+/// decode it here.
+pub(super) fn is_retryable_refusal(error: &crate::Error) -> bool {
+    matches!(
+        error,
+        crate::Error::ResourceLimit {
+            retryable: true,
+            ..
+        }
+    )
+}
+
 impl Connection {
     /// Set (or clear, with `None`) the authenticated principal for this
     /// connection (ADR-0273).
@@ -305,6 +320,17 @@ impl Connection {
                 });
     }
 
+    /// The statement-timeout error when `token`'s cancellation came from
+    /// the connection's statement deadline (ADR-0692), `None` for a plain
+    /// cancellation or no deadline: the one place a cancelled statement
+    /// or commit becomes [`crate::Error::TimedOut`].
+    pub(super) fn deadline_cause(&self, token: &CancelToken) -> Option<crate::Error> {
+        match (token.timed_out(), self.statement_timeout) {
+            (true, Some(limit)) => Some(crate::Error::timed_out(limit.budget, limit.requested)),
+            _ => None,
+        }
+    }
+
     /// [`Self::set_statement_timeout`] from a resolved
     /// [`relate_core::deadline::Limit`] (a surface's `TimeoutPolicy::resolve`
     /// answer): the one place the budget/requested split is owned.
@@ -340,6 +366,35 @@ impl Connection {
     /// ```
     pub fn set_access_mode(&mut self, mode: AccessMode) {
         self.access_mode = mode;
+    }
+
+    /// Run `f` with `mode` armed (`None` arms nothing), then put the previous mode back whatever
+    /// `f` returned — the one home of the per-call arm-and-restore (the
+    /// state it overrides lives here), so no caller restores by hand.
+    pub(crate) fn with_access_mode<T>(
+        &mut self,
+        mode: Option<AccessMode>,
+        f: impl FnOnce(&mut Connection) -> T,
+    ) -> T {
+        let Some(mode) = mode else {
+            return f(self);
+        };
+        /// Puts the previous mode back on every exit, an unwind included.
+        struct Restore<'a> {
+            conn: &'a mut Connection,
+            previous: AccessMode,
+        }
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.conn.access_mode = self.previous;
+            }
+        }
+        let previous = std::mem::replace(&mut self.access_mode, mode);
+        let guard = Restore {
+            conn: self,
+            previous,
+        };
+        f(&mut *guard.conn)
     }
 
     /// The statement budget set by [`Self::set_statement_timeout`].
@@ -453,51 +508,11 @@ impl Connection {
         Ok(())
     }
 
-    /// Plan a statement and return its plan tree (ADR-0344) without
-    /// executing it — the `EXPLAIN` plan as a structured `PlanNode`, for
-    /// callers that render it themselves: the CLI's terminal-width
-    /// rendering, tooling, and the later `PROFILE` phases. Admission runs
-    /// exactly as every statement's does — the health and
-    /// failed-transaction gates, parse, lower, plan, and the compile-time
-    /// gates of [`Self::admit_statement`], on the connection's 64 MiB
-    /// worker (ADR-0259), never the caller's stack — so a statement that
-    /// cannot be planned fails with the same typed error `EXPLAIN`
-    /// reports, and a planned write leaves the graph untouched. No
-    /// parameters are bound: a statement referencing one fails with the
-    /// same typed error as a plain [`Self::query`] without parameters.
-    pub fn explain_plan(&mut self, cypher: &str) -> Result<crate::PlanNode> {
-        let result = self.dispatch_plan(cypher);
-        if result.is_err() {
-            // Same epilogue as `run_cancellable`: a panicking worker may
-            // have left an explicit transaction's scratch in an unknown
-            // state; fail it like any other query error.
-            self.fail_txn();
-        }
-        // Planning admits no read, so the health check always applies.
-        self.inner.check_healthy()?;
-        result
-    }
-
-    /// Spawn the connection worker on first use, then plan there (the
-    /// `dispatch_query` shape: parse/lower/plan recurse proportionally to
-    /// input nesting, so they run on the 64 MiB worker).
-    #[cfg(not(target_arch = "wasm32"))]
-    fn dispatch_plan(&mut self, cypher: &str) -> Result<crate::PlanNode> {
-        // Planning admits no read and reports no progress: the wait is
-        // untimed (ADR-0312), so no heartbeat is armed.
-        Self::run_on_worker(self.worker_slot(), || self.plan_body(cypher), None)?
-    }
-
-    /// wasm32 has no threads. The host stack is whatever the environment gave us.
-    #[cfg(target_arch = "wasm32")]
-    fn dispatch_plan(&mut self, cypher: &str) -> Result<crate::PlanNode> {
-        self.plan_body(cypher)
-    }
-
     /// wasm32 has no worker to dispatch to: the statement runs on this
     /// thread through the one `run_query` body, so there is nothing to
     /// wait for and a heartbeat can never be due (ADR-0312) — the twin of
-    /// `dispatch_plan`'s wasm arm, and the target the mode-free
+    /// `dispatch_plan_only`'s wasm arm (plan.rs), and the target the
+    /// mode-free
     /// `run_cancellable` calls on every architecture.
     #[cfg(target_arch = "wasm32")]
     fn dispatch_query(
@@ -510,22 +525,6 @@ impl Connection {
     ) -> QueryOutcome {
         drop(heartbeat);
         self.run_query(cypher, params, token, stream)
-    }
-
-    /// The plan body, run on the connection's worker thread (ADR-0259):
-    /// the one admission sequence, then the tree build — the estimates
-    /// (ADR-0218) read from the store under a read guard, like the
-    /// admission's own planning above. ADR-0503: this path bypasses the
-    /// plan cache (no lookup, no insert) so the tree keeps spelling the
-    /// statement as written — a cached, auto-parameterized plan would
-    /// render `$__AUTO_*__` in its seek lines.
-    fn plan_body(&mut self, cypher: &str) -> Result<crate::PlanNode> {
-        let params = BTreeMap::new();
-        let admission =
-            self.admit_statement(cypher, &params, CacheUse::Bypass, web_time::Instant::now())?;
-        let _read = self.inner.read_guard()?;
-        let stats = crate::stats::GraphPatternStats::new(&self.inner.graph, &params);
-        Ok(crate::plan_node::plan_tree(&admission.logical, &stats).root)
     }
 
     pub fn query_with_params(
@@ -597,16 +596,15 @@ impl Connection {
         // this shared epilogue stays mode-free.
         let _deadline = relate_core::deadline::arm(token, self.statement_timeout.map(|l| l.budget));
         let mut outcome = self.dispatch_query(cypher, params, token, heartbeat, stream);
-        if let (true, Some(limit)) = (token.timed_out(), self.statement_timeout) {
+        if let Some(cause) = self.deadline_cause(token) {
             // The deadline's cause rewrites the cancellation, whether the
             // statement failed outright or as a staged execution failure.
-            let timed_out = || crate::Error::timed_out(limit.budget, limit.requested);
             match &mut outcome.result {
-                Err(error @ crate::Error::Cancelled) => *error = timed_out(),
+                Err(error @ crate::Error::Cancelled) => *error = cause,
                 Ok(Executed::Failed(failure))
                     if matches!(failure.error, crate::Error::Cancelled) =>
                 {
-                    failure.error = timed_out();
+                    failure.error = cause;
                 }
                 _ => {}
             }
@@ -619,13 +617,8 @@ impl Connection {
         // including a worker panic that may have left the scratch unknown,
         // fails the transaction so a rollback is required. Ordinary query
         // errors already failed it inside `run_query`; this is then a no-op.
-        let retryable_refusal = matches!(
-            outcome.result,
-            Err(crate::Error::ResourceLimit {
-                retryable: true,
-                ..
-            })
-        );
+        let retryable_refusal =
+            matches!(&outcome.result, Err(error) if is_retryable_refusal(error));
         if !matches!(outcome.result, Ok(Executed::Rows(_))) && !retryable_refusal {
             self.fail_txn();
         }

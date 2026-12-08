@@ -183,8 +183,6 @@ fn a_count_parameter_and_a_limit_ride_the_route() {
 fn shapes_the_class_walk_does_not_answer_stay_on_enumeration() {
     let g = tied();
     for q in [
-        // a fan: one end open
-        "MATCH p = SHORTEST 2 (a {id: 0})-[*..3]-(b) RETURN length(p) AS len",
         // an explicit WALK mode
         "MATCH p = SHORTEST 2 WALK (a {id: 0})-[*..3]-(b {id: 3}) RETURN length(p) AS len",
         // an inline predicate filters the search
@@ -196,17 +194,50 @@ fn shapes_the_class_walk_does_not_answer_stay_on_enumeration() {
     }
 }
 
+#[test]
+fn unified_selectors_and_fan_anchors_match_enumeration() {
+    let g = tied();
+    for q in [
+        // Open end (FanForward)
+        "MATCH p = ANY (a {id: 0})-[*..3]-(b) RETURN b.id, length(p) AS len",
+        "MATCH p = ANY 1 (a {id: 0})-[*..3]-(b) RETURN b.id, length(p) AS len",
+        "MATCH p = ANY 2 (a {id: 0})-[*..3]-(b) RETURN b.id, length(p) AS len",
+        "MATCH p = SHORTEST 1 (a {id: 0})-[*..3]-(b) RETURN b.id, length(p) AS len",
+        "MATCH p = SHORTEST GROUP (a {id: 0})-[*..3]-(b) RETURN b.id, length(p) AS len",
+        "MATCH p = SHORTEST 2 (a {id: 0})-[*..3]-(b) RETURN b.id, length(p) AS len",
+        "MATCH p = SHORTEST 2 GROUPS (a {id: 0})-[*..3]-(b) RETURN b.id, length(p) AS len",
+        // Open start (FanBackward)
+        "MATCH p = ANY (a)-[*..3]-(b {id: 3}) RETURN a.id, length(p) AS len",
+        "MATCH p = SHORTEST 2 (a)-[*..3]-(b {id: 3}) RETURN a.id, length(p) AS len",
+        "MATCH p = SHORTEST 2 GROUPS (a)-[*..3]-(b {id: 3}) RETURN a.id, length(p) AS len",
+        // Same-variable loop (Loop)
+        "MATCH p = ANY (a)-[*..3]-(a) RETURN a.id, length(p) AS len",
+        "MATCH p = SHORTEST 2 (a)-[*..3]-(a) RETURN a.id, length(p) AS len",
+        "MATCH p = SHORTEST 2 GROUPS (a)-[*..3]-(a) RETURN a.id, length(p) AS len",
+        "MATCH p = SHORTEST 2 (a)-[*0..3]-(a) RETURN a.id, length(p) AS len",
+    ] {
+        let (rows, counts) = run(&g, q);
+        assert!(counts.route_runs > 0, "{q} did not take the route");
+        assert_eq!(sorted(rows), gpm(&g, q), "{q}");
+    }
+}
+
 /// The complete graph on `n` nodes (one relationship per ordered pair
 /// `i < j`): the trails between two nodes within `n - 1` hops number in the
 /// millions, which the enumeration would have to list.
 fn complete(n: usize) -> Graph {
+    graph(n, &clique_rels(0, n))
+}
+
+/// The relationships of a complete graph on the nodes `lo..hi`.
+fn clique_rels(lo: usize, hi: usize) -> Vec<(usize, usize, &'static str)> {
     let mut rels = Vec::new();
-    for i in 0..n {
-        for j in i + 1..n {
+    for i in lo..hi {
+        for j in i + 1..hi {
             rels.push((i, j, "R"));
         }
     }
-    graph(n, &rels)
+    rels
 }
 
 #[test]
@@ -304,4 +335,69 @@ fn a_hub_start_does_not_scan_the_neighbours_it_cannot_leave_through() {
             counts.expands
         );
     }
+}
+
+/// A self-pair with no closed trail ends at once: node 0 hangs off a dense
+/// core by one relationship, so no trail leaves and returns to it, however
+/// many lengths the unbounded pattern allows and however many trails the core
+/// holds. The work bound is the one pendant relationship, with slack: the
+/// 10-node core's walk would be in the thousands (and, unbounded, never
+/// returns).
+#[test]
+fn a_self_pair_without_a_closed_trail_does_no_work() {
+    let mut rels = vec![(0, 1, "R")];
+    rels.extend(clique_rels(1, 11));
+    let g = graph(11, &rels);
+    // The length-only consumer rides the counted ladder, the path consumer
+    // the trail ladder: both end at once.
+    for selector in ["SHORTEST 2 ", "SHORTEST 2 GROUPS ", "ANY 2 "] {
+        for ret in ["length(p) AS len", "[n IN nodes(p) | n.id] AS ns"] {
+            let q = format!("MATCH p = {selector}(a {{id: 0}})-[:R*]-(b {{id: 0}}) RETURN {ret}");
+            let (rows, counts) = run(&g, &q);
+            assert!(counts.route_runs > 0, "declined: {q}");
+            assert!(rows.is_empty(), "{q}");
+            assert!(
+                counts.expands < 100,
+                "{q} followed {} relationships",
+                counts.expands
+            );
+        }
+    }
+}
+
+/// A self-pair that does have a closed trail answers from its shortest
+/// closed length: a triangle behind a two-relationship tail closes at 3.
+#[test]
+fn a_self_pair_with_a_closed_trail_starts_at_its_length() {
+    let g = graph(
+        5,
+        &[
+            (0, 1, "R"),
+            (1, 2, "R"),
+            (2, 3, "R"),
+            (3, 1, "R"),
+            (3, 4, "R"),
+        ],
+    );
+    for selector in ["SHORTEST 2 ", "SHORTEST 1 GROUPS ", "ANY 2 "] {
+        for node in [0, 1] {
+            for ret in ["length(p) AS len", "[n IN nodes(p) | n.id] AS ns"] {
+                let q = format!(
+                    "MATCH p = {selector}(a {{id: {node}}})-[:R*]-(b {{id: {node}}}) RETURN {ret}"
+                );
+                let (rows, counts) = run(&g, &q);
+                assert!(counts.route_runs > 0, "declined: {q}");
+                assert_eq!(sorted(rows), gpm(&g, &q), "{q}");
+            }
+        }
+    } // The ladder starts at the closed length: node 1's triangle closes at 3,
+      // so lengths 1 and 2 are never walked (27 relationship reads, 30 when
+      // they are).
+    let q = "MATCH p = SHORTEST 2 (a {id: 1})-[:R*]-(b {id: 1}) RETURN length(p) AS len";
+    let (_, counts) = run(&g, q);
+    assert!(
+        counts.expands < 30,
+        "{q} followed {} relationships",
+        counts.expands
+    );
 }

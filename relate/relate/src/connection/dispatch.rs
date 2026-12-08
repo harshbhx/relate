@@ -35,6 +35,7 @@ use super::Connection;
 use crate::commit::commit_write;
 use crate::gate::ResultStamp;
 use crate::phase_timing::TimingStamp;
+use crate::procedures::plan_mutates_store;
 use crate::{CancelToken, Error, QueryResult, Result, Value};
 
 /// The dispatch-only inputs bundled so `dispatch` stays under
@@ -357,9 +358,12 @@ impl Connection {
             Ok(reservation) => reservation,
             Err(error) => return QueryOutcome::not_admitted(Err(error)),
         };
-        if let Err(error) = self.charge_plan(memory, &mut reservation) {
-            return QueryOutcome::not_admitted(Err(error));
-        }
+        // Plan bytes reserved for an uncached run: held to the end of the
+        // statement, released after the reservation settles.
+        let plan_hold = match self.charge_plan(memory) {
+            Ok(hold) => hold,
+            Err(error) => return QueryOutcome::not_admitted(Err(error)),
+        };
         // The admission guard: installs the reserved ledger on this thread
         // for the statement's execution — a local (and the engaged check
         // below) because its exclusive-borrow lifetime cannot be co-owned
@@ -424,7 +428,7 @@ impl Connection {
         // bundle — the facts it consumes, never the whole admission
         // (REL8-1946; ADR-0504's shared tail).
         let mut outcome = if let Some(metrics) = metrics {
-            let facts = RenderFacts::new(logical, admin, &stamp, started, timing);
+            let facts = RenderFacts::new(logical, admin, &stamp, started, timing, preamble);
             self.profile_epilogue(outcome, &facts, params, cypher, &metrics)
         } else {
             outcome
@@ -436,6 +440,7 @@ impl Connection {
         if let Some(reservation) = reservation {
             reservation.settle(&self.inner.resolved.budget, &mut outcome);
         }
+        drop(plan_hold);
         if let Ok(executed) = outcome.result.as_mut() {
             // The header both `Executed` variants carry (`Failed`
             // included — its columns are user-visible too), read through
@@ -695,10 +700,11 @@ impl Connection {
         ArmRun::Admitted(result.map(ArmOutput::read))
     }
 
-    /// The explicit-transaction arm: derive the target and admit the read
-    /// under the read guard, then run in the transaction's overlay. A
-    /// refused admission is [`ArmRun::Refused`], the read arm's one refusal
-    /// path.
+    /// The explicit-transaction arm: refuse a write statement on a
+    /// non-writable handle at the statement (the writability gate), derive
+    /// the target and admit the read under the read guard, then run in the
+    /// transaction's overlay. A refused admission is [`ArmRun::Refused`],
+    /// the read arm's one refusal path.
     fn txn_arm(
         &self,
         txn: &OpenTxn,
@@ -716,6 +722,19 @@ impl Connection {
             Err(e) => return ArmRun::Refused(e),
         };
         let shared = &self.inner;
+        // A write statement on a non-writable handle is refused here, at
+        // the statement, as the auto-commit arm refuses it — not at COMMIT
+        // after the overlay has accepted it and served it back to later
+        // statements (ADR-0136 §4). The same admission gate the commit path
+        // calls, so the two cannot drift.
+        // Keyed on the statement's write-attempt fact (`plan_mutates_store`,
+        // the access-mode gate's key), not the routing class: a read-only
+        // `LOAD CSV` or subquery is a read here.
+        if plan_mutates_store(logical) {
+            if let Err(e) = crate::ensure_writable(shared) {
+                return ArmRun::Refused(e);
+            }
+        }
         // `begin` already pinned the transaction's view. Only admission
         // must be serialized with poison publication, not its execution.
         let schema = match shared.read_guard() {

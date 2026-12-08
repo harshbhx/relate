@@ -22,8 +22,6 @@
 //! tokens are kept verbatim — only the class changes (the ADR-0489
 //! vocabulary).
 
-use std::collections::BTreeMap;
-
 use relate_core::{ArgumentFault, Error, ErrorKind, Result, Value};
 
 /// `point()` argument handling (ADR-0167, LABS-169). Nodes and relationships
@@ -86,7 +84,7 @@ impl Family {
 /// else the error — every key set and the error text derive from the two
 /// families' own key tables, so a renamed axis cannot leave the probe or
 /// the message spelling the old vocabulary.
-fn family_from_map(map: &BTreeMap<String, Value>) -> Result<Family> {
+fn family_from_map(map: &relate_core::ValueMap) -> Result<Family> {
     let cartesian = Family::Cartesian.keys();
     let geographic = Family::Geographic.keys();
     for (family, keys) in [
@@ -240,17 +238,17 @@ const COORDINATE_KEYS: [&str; 6] = {
 /// "If any argument … is null, null will be returned"). Checked before the
 /// family and type rules, so `point({x: 1, y: null})` is null, not a type
 /// error — the same rule the node predicates already apply to null points.
-fn null_coordinate(map: &BTreeMap<String, Value>) -> bool {
+fn null_coordinate(map: &relate_core::ValueMap) -> bool {
     COORDINATE_KEYS
         .iter()
-        .any(|key| matches!(map.get(*key), Some(Value::Null)))
+        .any(|key| matches!(map.get(key), Some(Value::Null)))
 }
 
 /// Neo4j-verified construction rules: cartesian iff both `x` and `y` are
 /// present, else geographic iff both `latitude` and `longitude` are present,
 /// else an error. `crs` names the CRS (the name spelling of `srid`); other
 /// extra properties are ignored.
-fn point_from_map(map: &BTreeMap<String, Value>) -> Result<Value> {
+fn point_from_map(map: &relate_core::ValueMap) -> Result<Value> {
     if null_coordinate(map) {
         return Ok(Value::Null);
     }
@@ -298,7 +296,7 @@ fn point_from_map(map: &BTreeMap<String, Value>) -> Result<Value> {
 /// present when they agree. Absent picks the family/dimension default; a
 /// present value must match the coordinate dimension (3D srid iff `z` is
 /// present), and geographic coordinates reject cartesian srids.
-fn resolve_srid(map: &BTreeMap<String, Value>, family: Family, z: Option<f64>) -> Result<Srid> {
+fn resolve_srid(map: &relate_core::ValueMap, family: Family, z: Option<f64>) -> Result<Srid> {
     // The named srid carries its own spelling, so the conflict error below
     // reads it from the pair instead of re-deriving it behind an invariant.
     let named: Option<(Srid, &str)> = match map.get("crs") {
@@ -356,7 +354,7 @@ fn resolve_srid(map: &BTreeMap<String, Value>, family: Family, z: Option<f64>) -
 /// A coordinate key that may be absent; present values must be finite
 /// numbers. Neo4j-verified (22N24): NaN and ±Infinity are rejected for
 /// every coordinate key.
-fn coordinate(map: &BTreeMap<String, Value>, key: &str) -> Result<Option<f64>> {
+fn coordinate(map: &relate_core::ValueMap, key: &str) -> Result<Option<f64>> {
     let value = match map.get(key) {
         None => return Ok(None),
         Some(Value::Int(i)) => *i as f64,
@@ -388,7 +386,7 @@ fn coordinate_type_error(key: &str) -> Error {
 /// (`family_from_map` returns a family only when both its leading keys
 /// are in the map, and `null_coordinate` has already run); a present
 /// value that is not a number is the one reachable error.
-fn required_coordinate(map: &BTreeMap<String, Value>, key: &str) -> Result<f64> {
+fn required_coordinate(map: &relate_core::ValueMap, key: &str) -> Result<f64> {
     coordinate(map, key)?.ok_or_else(|| coordinate_type_error(key))
 }
 
@@ -544,10 +542,10 @@ fn distance_between(
 }
 
 /// `point.distance(a, b)`: the distance between two points of one CRS,
-/// null when either argument is null or the CRSes differ, a type error for
-/// any other argument shape. The `point.withinBBox` and `point()` entry
-/// points follow the same split: null in, null out; wrong shape, typed
-/// error.
+/// null when either argument is null, not a point, or of a different CRS
+/// family; a wrong argument count is the one typed refusal. The
+/// `point.withinBBox` entry point follows the same split; `point()` keeps
+/// its typed errors for a malformed map.
 pub(crate) fn point_distance(vals: &[Value]) -> Result<Value> {
     if has_null_argument(vals, 2) {
         return Ok(Value::Null);
@@ -604,14 +602,19 @@ fn bbox_contains(p: &[f64; 3], lo: &[f64; 3], hi: &[f64; 3], srid: i32) -> bool 
 }
 
 /// `point.withinBBox(p, lowerLeft, upperRight)`: inclusive containment of
-/// `p` in the box the two corner points span, null when any argument is
-/// null or the CRSes differ, a type error for any other argument shape.
+/// `p` in the box the two corner points span. Null when any argument is
+/// null, when any argument is not a point (a string, a number, a list, a
+/// map — live Neo4j answers null for every such shape, so a row whose
+/// stored value cannot be a point simply fails the predicate), or when the
+/// CRSes differ. A malformed point (a 3D srid with no height) is still an
+/// `InvalidPoint` error, and a wrong argument count is the one typed
+/// refusal, exactly as `point.distance` splits it.
 pub(crate) fn point_within_bbox(vals: &[Value]) -> Result<Value> {
-    if has_null_argument(vals, 3) {
-        return Ok(Value::Null);
-    }
-    match (vals.first(), vals.get(1), vals.get(2)) {
-        (Some(Value::Point(p)), Some(Value::Point(lo)), Some(Value::Point(hi))) => {
+    // Matching the slice itself, so the count is part of the pattern: the
+    // registry owns it, and the last arm is the refusal a future entry
+    // point meets for a wrong count, never a silent null.
+    match vals {
+        [Value::Point(p), Value::Point(lo), Value::Point(hi)] => {
             match decode_family(p, &[lo, hi])? {
                 None => Ok(Value::Null),
                 // The family decode proves one CRS across the three
@@ -624,7 +627,12 @@ pub(crate) fn point_within_bbox(vals: &[Value]) -> Result<Value> {
                 ))),
             }
         }
-        _ => Err(Error::ty("point.withinBBox() requires three points")),
+        // Three arguments that are not all points — a null, a string, a
+        // number, a list, a map: not a fault (live 2026.05 answers null).
+        [_, _, _] => Ok(Value::Null),
+        _ => Err(Error::invalid_number_of_arguments(
+            "point.withinBBox() requires exactly three arguments",
+        )),
     }
 }
 

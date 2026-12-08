@@ -22,7 +22,7 @@ use relate_core::{NodeId, Result};
 use relate_ir::Direction;
 
 use crate::hash_seed::IdSet;
-use crate::shortest::Search;
+use crate::shortest::{AdmissionIdentity, EdgeAdmission, RelAdmission, Search};
 
 /// The most nodes one reach set holds. A set is `cap` ids at most (about
 /// 16 MiB), charged to the workspace ledger while it lives; a start whose
@@ -73,14 +73,46 @@ pub(super) fn take_reach_counts() -> (u64, u64) {
     (BUILDS.with(|c| c.replace(0)), SKIPS.with(|c| c.replace(0)))
 }
 
-/// What one search reads of a start: its identity and the hop bound that
-/// shapes the reach set. The relationship types are the pattern's, fixed
-/// for the cache's life.
+/// The reach-cache identity of a search's relationship admission
+/// (ADR-0776): absent when the search admits every relationship; shared
+/// when the admission reads only parameters — its reach sets are valid
+/// across the clause's rows; this route's own, named by the serial id
+/// the clause's caches minted for it, when it reads the input row. The
+/// vocabulary lives here, the one comparator's module: the general
+/// search side carries the admission, this cache alone decides how it
+/// keys it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RelKey {
+    None,
+    Shared,
+    Own(u64),
+}
+
+/// What one search reads of a start: its identity, the hop bound that
+/// shapes the reach set, and the identities of its relationship admission
+/// and QPP edge admission (`rels` and `edges`). The relationship types are
+/// the pattern's, fixed for the cache's life.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Key {
     start: NodeId,
     dir: Direction,
     max: u32,
+    /// The QPP edge admission orients `(head, tail)` from this.
+    reversed: bool,
+    rels: RelKey,
+    edges: RelKey,
+}
+
+impl RelKey {
+    /// The one derivation: no admission, a row-invariant one every row
+    /// shares, or one scoped to its own route.
+    fn of(admission: Option<&AdmissionIdentity>) -> Self {
+        match admission {
+            None => RelKey::None,
+            Some(identity) if identity.row_invariant() => RelKey::Shared,
+            Some(identity) => RelKey::Own(identity.id()),
+        }
+    }
 }
 
 impl Key {
@@ -89,6 +121,9 @@ impl Key {
             start,
             dir: search.dir,
             max: search.max,
+            reversed: search.is_reversed,
+            rels: RelKey::of(search.rels.as_ref().map(RelAdmission::identity)),
+            edges: RelKey::of(search.edges.as_ref().map(EdgeAdmission::identity)),
         }
     }
 }

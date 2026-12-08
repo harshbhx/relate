@@ -27,12 +27,13 @@ pub(crate) struct Residual<'a> {
 
 impl Residual<'_> {
     /// The degenerate residual — no conjuncts, empty scope: the one
-    /// spelling of "read with no residual pushdown".
+    /// spelling of "read with no residual pushdown", its empty set the
+    /// one shared [`empty_name_set`](super::scope::empty_name_set)
+    /// every empty name set in the crate points at.
     pub(crate) fn empty() -> Residual<'static> {
-        static EMPTY_SCOPE: std::sync::OnceLock<HashSet<String>> = std::sync::OnceLock::new();
         Residual {
             conjuncts: &[],
-            scope: EMPTY_SCOPE.get_or_init(HashSet::new),
+            scope: super::scope::empty_name_set(),
         }
     }
 }
@@ -302,8 +303,16 @@ pub(crate) fn match_scope(
     row: &Row,
     patterns: &[PathPattern],
 ) -> HashSet<String> {
+    match_scope_refs(graph, row, patterns.iter())
+}
+
+pub(crate) fn match_scope_refs<'a>(
+    graph: &ExecGraph<'_>,
+    row: &Row,
+    patterns: impl IntoIterator<Item = &'a PathPattern>,
+) -> HashSet<String> {
     // The row-key half is the one visible-keys walk; the pattern half adds
-    // the names this clause is about to bind.
+    // the names this clause (or fused clause run) is about to bind.
     let mut s: HashSet<String> = super::scope::visible_keys(graph, row).into_iter().collect();
     for pattern in patterns {
         for_each_pattern_bound_name(pattern, &mut |name| {

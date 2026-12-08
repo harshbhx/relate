@@ -8,7 +8,7 @@
 //! - `MorselPipeline` / `FrontierNfa` / `Walker` on remaining shapes.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use relate_ir::{is_agg_expr, path_pattern_vars, Clause, Expr, MatchMode, PathPattern, Projection};
 use relate_names::{NamedToken, SmallName};
@@ -17,7 +17,7 @@ use crate::stats::PatternStats;
 
 use super::estimate::{endpoint_estimate, where_conjuncts_of, Basis, Estimate};
 use super::junction::junction_split_pays;
-use super::wcoj::plan_wcoj;
+use super::wcoj::{collect_fused_wcoj_run, plan_wcoj};
 use super::{
     apply_hop_bound, can_reverse_path, direction_cost, seed_on_rel_start, seed_rows, walk_cost,
 };
@@ -200,14 +200,16 @@ fn per_row_expand_cost(
     apply_hop_bound(1, start_node, rel, seed_is_start, stats).max(1)
 }
 
-/// Populate the per-`(part_idx, clause_idx)` `MatchStrategy` map for one stage's parts.
+/// Populate the per-`(part_idx, clause_idx)` `MatchStrategy` map for one
+/// stage's parts — [`crate::plan::MatchStrategyMap`], the table's one
+/// type spelling, on the producing side too.
 pub(crate) fn plan_match_strategies(
-    parts: &[Vec<Clause>],
+    parts: &[crate::plan::PlanPart],
     stats: &dyn PatternStats,
-) -> BTreeMap<(usize, usize), MatchStrategy> {
-    let mut strategies = BTreeMap::new();
-    for (part_idx, clauses) in parts.iter().enumerate() {
-        plan_part_strategies(part_idx, clauses, stats, &mut strategies);
+) -> crate::plan::MatchStrategyMap {
+    let mut strategies = crate::plan::MatchStrategyMap::new();
+    for (part_idx, part) in parts.iter().enumerate() {
+        plan_part_strategies(part_idx, &part.clauses, stats, &mut strategies);
     }
     strategies
 }
@@ -259,18 +261,119 @@ fn advance_var_labels(
     var_labels.retain(|var, _| var.with_str(|s| bound.contains(s)));
 }
 
+fn record_match_var_labels(
+    var_labels: &mut HashMap<SmallName, Vec<NamedToken>>,
+    patterns: &[PathPattern],
+) {
+    for pat in patterns {
+        for node in &pat.nodes {
+            if let Some(var) = &node.variable {
+                if !node.labels.is_empty() {
+                    let entry = var_labels.entry(var.clone()).or_default();
+                    for lbl in &node.labels {
+                        if !entry.contains(lbl) {
+                            entry.push(lbl.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn advance_clause_state(
+    scope: &mut Vec<String>,
+    bound: &mut HashSet<String>,
+    var_labels: &mut HashMap<SmallName, Vec<NamedToken>>,
+    est_rows: &mut Option<u128>,
+    clause: &Clause,
+    stats: &dyn PatternStats,
+) {
+    if let Clause::Match { patterns, .. } = clause {
+        record_match_var_labels(var_labels, patterns);
+    }
+    *est_rows = advance_est_rows(clause, bound, *est_rows, stats);
+    let introduced = crate::rewrite::bindings_of(clause, scope);
+    crate::rewrite::advance_scope(scope, bound, clause, &introduced);
+    advance_var_labels(var_labels, clause, bound);
+}
+
 fn plan_part_strategies(
     part_idx: usize,
     clauses: &[Clause],
     stats: &dyn PatternStats,
-    out: &mut BTreeMap<(usize, usize), MatchStrategy>,
+    out: &mut crate::plan::MatchStrategyMap,
 ) {
     let mut scope: Vec<String> = Vec::new();
     let mut bound: HashSet<String> = HashSet::new();
     let mut var_labels: HashMap<SmallName, Vec<NamedToken>> = HashMap::new();
     let mut est_rows: Option<u128> = Some(1);
 
-    for (clause_idx, clause) in clauses.iter().enumerate() {
+    let mut clause_idx = 0usize;
+    while clause_idx < clauses.len() {
+        let clause = &clauses[clause_idx];
+        if matches!(
+            clause,
+            Clause::Match {
+                optional: false,
+                search: None,
+                ..
+            }
+        ) {
+            if let Some((run, _plan)) =
+                collect_fused_wcoj_run(&clauses[clause_idx..], &bound, stats)
+            {
+                out.insert((part_idx, clause_idx), MatchStrategy::WcojIntersect);
+                advance_clause_state(
+                    &mut scope,
+                    &mut bound,
+                    &mut var_labels,
+                    &mut est_rows,
+                    clause,
+                    stats,
+                );
+                for offset in 1..run.clause_count {
+                    let idx = clause_idx + offset;
+                    let trailing = &clauses[idx];
+                    if let Clause::Match {
+                        optional,
+                        match_mode,
+                        patterns,
+                        where_clause,
+                        search,
+                        ..
+                    } = trailing
+                    {
+                        let clause_scope = ClauseScope {
+                            bound: &bound,
+                            var_labels: &var_labels,
+                            est_rows,
+                        };
+                        let fallback = select_match_strategy(
+                            *optional,
+                            *match_mode,
+                            patterns,
+                            where_clause.as_ref(),
+                            search.is_some(),
+                            &clause_scope,
+                            stats,
+                        );
+                        out.insert((part_idx, idx), fallback);
+                    }
+                    advance_clause_state(
+                        &mut scope,
+                        &mut bound,
+                        &mut var_labels,
+                        &mut est_rows,
+                        trailing,
+                        stats,
+                    );
+                }
+                clause_idx += run.clause_count;
+                continue;
+            }
+        }
+
         if let Clause::Match {
             optional,
             match_mode,
@@ -295,25 +398,16 @@ fn plan_part_strategies(
                 stats,
             );
             out.insert((part_idx, clause_idx), strategy);
-            for pat in patterns {
-                for node in &pat.nodes {
-                    if let Some(var) = &node.variable {
-                        if !node.labels.is_empty() {
-                            let entry = var_labels.entry(var.clone()).or_default();
-                            for lbl in &node.labels {
-                                if !entry.contains(lbl) {
-                                    entry.push(lbl.clone());
-                                }
-                            }
-                        }
-                    }
-                }
-            }
         }
-        est_rows = advance_est_rows(clause, &bound, est_rows, stats);
-        let introduced = crate::rewrite::bindings_of(clause, &scope);
-        crate::rewrite::advance_scope(&mut scope, &mut bound, clause, &introduced);
-        advance_var_labels(&mut var_labels, clause, &bound);
+        advance_clause_state(
+            &mut scope,
+            &mut bound,
+            &mut var_labels,
+            &mut est_rows,
+            clause,
+            stats,
+        );
+        clause_idx += 1;
     }
 }
 

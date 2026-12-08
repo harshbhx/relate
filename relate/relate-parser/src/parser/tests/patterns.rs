@@ -22,8 +22,8 @@ fn test_parse_simple_match_return() {
     match &stmt.clauses[1] {
         Clause::Return(r) => {
             assert_eq!(r.items.len(), 1);
-            match &r.items[0].expr {
-                Expr::Variable(name) => assert_eq!(name, "n"),
+            match &r.items[0].expr.kind {
+                ExprKind::Variable(name) => assert_eq!(name, "n"),
                 _ => panic!("expected variable"),
             }
         }
@@ -59,7 +59,7 @@ fn test_parse_match_with_properties() {
                 assert_eq!(n.properties[0].0, "name");
                 assert_eq!(
                     n.properties[0].1,
-                    Expr::Literal(LiteralValue::String("Alice".into()))
+                    Expr::unspanned(ExprKind::Literal(LiteralValue::String("Alice".into())))
                 );
             }
             _ => panic!("expected node"),
@@ -205,6 +205,119 @@ fn test_single_dash_arrowhead_spaced_or_glued_stays_rejected() {
 }
 
 #[test]
+fn test_unicode_dash_and_arrowhead_spellings_keep_the_direction_matrix() {
+    // The openCypher oC_Dash / oC_LeftArrowHead / oC_RightArrowHead
+    // Unicode alternatives land on the same direction-matrix cells as
+    // their ASCII twins, mixed freely per position: the plain head dash
+    // and the tail dash accept either spelling family, the spaced left
+    // head is the ASCII `<` or a Unicode left head followed by a dash of
+    // either family, and the spaced right head is the ASCII `>` or a
+    // Unicode right head. The fused ASCII `->` has no Unicode twin — the
+    // lexer emits each Unicode spelling as its own single-character
+    // token, and the head reader composes them — so a Unicode tail dash
+    // composes with the fused tail too.
+    for (q, want) in [
+        ("MATCH (a)–[r]–(b) RETURN b", Direction::Both),
+        ("MATCH (a)–[r]-(b) RETURN b", Direction::Both),
+        ("MATCH (a)-[r]–(b) RETURN b", Direction::Both),
+        ("MATCH (a)––(b) RETURN b", Direction::Both),
+        ("MATCH (a)—[r]−(b) RETURN b", Direction::Both),
+        ("MATCH (a)–[r]–⟩(b) RETURN b", Direction::Right),
+        ("MATCH (a)-[r]-⟩(b) RETURN b", Direction::Right),
+        ("MATCH (a)–[r]–>(b) RETURN b", Direction::Right),
+        ("MATCH (a)–[r]->(b) RETURN b", Direction::Right),
+        ("MATCH (a)⟨–[r]–(b) RETURN b", Direction::Left),
+        ("MATCH (a)⟨-[r]-(b) RETURN b", Direction::Left),
+        ("MATCH (a)<–[r]–(b) RETURN b", Direction::Left),
+        ("MATCH (a)⟨––(b) RETURN b", Direction::Left),
+        ("MATCH (a)⟨–[r]–⟩(b) RETURN b", Direction::Both),
+        ("MATCH (a)<-[r]–⟩(b) RETURN b", Direction::Both),
+        ("MATCH (a)<–[r]->(b) RETURN b", Direction::Both),
+    ] {
+        let stmt = parse_ok(q);
+        match &match_clause(&stmt).pattern[0].elements[1] {
+            PatternElement::Relationship(r) => {
+                assert_eq!(r.direction, want, "{q}");
+            }
+            _ => panic!("{q}: expected relationship"),
+        }
+    }
+}
+
+#[test]
+fn test_unicode_spellings_compose_with_pattern_bodies() {
+    // The Unicode heads compose with the bracket body's own grammar —
+    // types, hop bounds, an inline element WHERE whose comparison
+    // operators stay ASCII — with the GPM postfix quantifier after the
+    // tail dash, and inside a quantified parenthesized subpath group.
+    fn first_relationship(elements: &[PatternElement]) -> Option<&RelPattern> {
+        elements.iter().find_map(|e| match e {
+            PatternElement::Relationship(r) => Some(r),
+            PatternElement::Quantified(q) => first_relationship(&q.elements),
+            _ => None,
+        })
+    }
+    for (q, want) in [
+        (
+            "MATCH (a)⟨–[r:R*1..2 WHERE r.p > 1]–⟩(b) RETURN b",
+            Direction::Both,
+        ),
+        ("MATCH (a)–[r]–+(b) RETURN b", Direction::Both),
+        ("MATCH p = ((a)⟨–[r]–(b)){1,2} RETURN p", Direction::Left),
+    ] {
+        let stmt = parse_ok(q);
+        let rel = first_relationship(&match_clause(&stmt).pattern[0].elements)
+            .unwrap_or_else(|| panic!("{q}: expected a relationship element"));
+        assert_eq!(rel.direction, want, "{q}");
+    }
+}
+
+#[test]
+fn test_unicode_single_dash_forms_and_operator_sites_stay_rejected() {
+    // The single-dash forms (a head dash or a left head without the
+    // closing tail dash) stay rejections whatever the spelling family,
+    // reported from the relationship pattern itself; and every
+    // operator site keeps its ASCII-only dash — arithmetic, unary
+    // minus, `-=` and list-slice negatives never accept a Unicode dash,
+    // each rejection surfacing the character-level
+    // `InvalidUnicodeCharacter` detail (the Mathematical3 [1] class).
+    for q in [
+        "MATCH (a)–⟩(b) RETURN b",
+        "MATCH (a)-⟩(b) RETURN b",
+        "MATCH (a)–>(b) RETURN b",
+        "MATCH (a)⟨(b) RETURN b",
+        "MATCH (a)⟨-(b) RETURN b",
+        "MATCH (a)–(b) RETURN b",
+        "RETURN (a)⟨(b)",
+        "RETURN 1 – 2",
+        "RETURN –1",
+        "MATCH (n) SET n.x –= 1",
+        "RETURN xs[–1]",
+    ] {
+        assert!(parse(q).is_err(), "{q} must stay rejected");
+    }
+    let tail = parse("MATCH (a)–⟩(b) RETURN b").unwrap_err();
+    assert!(
+        tail.message.contains("expected -> or -, got"),
+        "wrong error: {}",
+        tail.message
+    );
+    assert_eq!(tail.detail, Some("InvalidUnicodeCharacter"), "{tail}");
+    let left = parse("MATCH (a)⟨(b) RETURN b").unwrap_err();
+    assert!(
+        left.message.contains("expected - after ⟨, got"),
+        "wrong error: {}",
+        left.message
+    );
+    // The subtraction rejection keeps the TCK Mathematical3 [1] shape:
+    // a SyntaxError whose detail is the character-level
+    // InvalidUnicodeCharacter, positioned at the offending character.
+    let sub = parse("RETURN 42 — 41").unwrap_err();
+    assert_eq!(sub.detail, Some("InvalidUnicodeCharacter"), "{sub}");
+    assert_eq!((sub.line, sub.col), (1, 11), "{sub}");
+}
+
+#[test]
 fn test_expression_comparisons_survive_the_spaced_head_acceptance() {
     // The spaced left head is a pattern-body form: in an expression a `<`
     // after a `)` keeps its comparison meaning, so `(a) < (b)` and the
@@ -222,12 +335,12 @@ fn test_expression_comparisons_survive_the_spaced_head_acceptance() {
             panic!("{q}: expected a RETURN");
         };
         assert!(
-            matches!(r.items[0].expr, Expr::Comparison(_)),
+            matches!(&r.items[0].expr.kind, ExprKind::Comparison(_)),
             "{q}: expected a comparison, got {:?}",
             r.items[0].expr
         );
         assert!(
-            matches!(tr.items[0].expr, Expr::Comparison(_)),
+            matches!(&tr.items[0].expr.kind, ExprKind::Comparison(_)),
             "{twin}: expected a comparison, got {:?}",
             tr.items[0].expr
         );
@@ -249,12 +362,12 @@ fn test_parenthesised_operand_before_subtraction_is_not_a_pattern() {
         ("MATCH (n) RETURN (n.x) - 1 AS c", "-"),
     ] {
         let expr = return_expr(&parse_ok(q)).clone();
-        let Expr::Binary(b) = expr else {
+        let ExprKind::Binary(b) = &expr.kind else {
             panic!("{q}: expected a binary arithmetic expression, got {expr:?}");
         };
         assert_eq!(b.op, op, "{q}");
         assert!(
-            matches!(b.left, Expr::Paren(_)),
+            matches!(&b.left.kind, ExprKind::Paren(_)),
             "{q}: left operand {:?}",
             b.left
         );
@@ -267,15 +380,19 @@ fn test_list_element_before_subtraction_is_not_a_pattern_comprehension() {
     // holding a subtraction, not a pattern comprehension.
     let q = "WITH 5 AS l2 RETURN [(l2) - 3] AS c";
     let stmt = parse_ok(q);
-    let Expr::List(elements) = return_expr(&stmt) else {
+    let ExprKind::List(elements) = &return_expr(&stmt).kind else {
         panic!("{q}: expected a list literal, got {:?}", return_expr(&stmt));
     };
-    let [Expr::Binary(b)] = elements.as_slice() else {
+    let [Expr {
+        kind: ExprKind::Binary(b),
+        ..
+    }] = elements.as_slice()
+    else {
         panic!("{q}: expected one subtraction element, got {elements:?}");
     };
     assert_eq!(b.op, "-", "{q}");
     assert!(
-        matches!(b.left, Expr::Paren(_)),
+        matches!(&b.left.kind, ExprKind::Paren(_)),
         "{q}: left operand {:?}",
         b.left
     );
@@ -285,7 +402,8 @@ fn test_list_element_before_subtraction_is_not_a_pattern_comprehension() {
 fn test_relationship_continuations_after_a_parenthesised_node_stay_patterns() {
     // Every relationship spelling still reads as a pattern in expression
     // position: the pattern predicate after WHERE and the pattern
-    // comprehension after `[`.
+    // comprehension after `[` — the Unicode spellings included, through
+    // the same head classification the ASCII pair flows through.
     for rel in [
         "-->",
         "<--",
@@ -295,18 +413,27 @@ fn test_relationship_continuations_after_a_parenthesised_node_stay_patterns() {
         "<-[:R]-",
         "-[r]-",
         "-[*1..2]->",
+        "–[r]–",
+        "⟨–[r]–",
+        "–[r]–⟩",
     ] {
         let q = format!("MATCH (a), (b) WHERE (a){rel}(b) RETURN a");
         let stmt = parse_ok(&q);
         let where_expr = &match_clause(&stmt).where_expr;
         assert!(
-            matches!(where_expr, Some(Expr::PatternPredicate(_))),
+            matches!(
+                where_expr,
+                Some(Expr {
+                    kind: ExprKind::PatternPredicate(_),
+                    ..
+                })
+            ),
             "{q}: expected a pattern predicate, got {where_expr:?}"
         );
         let q = format!("MATCH (a) RETURN [(a){rel}(m) | m.x] AS xs");
         let stmt = parse_ok(&q);
         assert!(
-            matches!(return_expr(&stmt), Expr::PatternComprehension(_)),
+            matches!(&return_expr(&stmt).kind, ExprKind::PatternComprehension(_)),
             "{q}: expected a pattern comprehension, got {:?}",
             return_expr(&stmt)
         );
@@ -354,8 +481,8 @@ fn test_parse_variable_length_rel() {
 fn test_parse_pattern_predicate() {
     let stmt = parse("MATCH (n) WHERE (n)-[:KNOWS]->() RETURN n").unwrap();
     match &stmt.clauses[0] {
-        Clause::Match(m) => match m.where_expr.as_ref().unwrap() {
-            Expr::PatternPredicate(_) => {}
+        Clause::Match(m) => match &m.where_expr.as_ref().unwrap().kind {
+            ExprKind::PatternPredicate(_) => {}
             _ => panic!("expected pattern predicate"),
         },
         _ => panic!("expected match"),
@@ -566,8 +693,8 @@ fn test_pattern_comprehension_quantifiers_isolated_from_clause_forms() {
 #[test]
 fn test_tree_cache_replay_keeps_a_comprehensions_quantifier_scope() {
     // The tree cache's take must not replay the parking context's
-    // quantifier state into a comprehension body: `quantifiers` is
-    // `mem::take`n at the body's entry (the isolation the test above
+    // quantifier state into a comprehension body: the clause-local
+    // group is reset at the body's entry (the isolation the test above
     // pins), so the body's own form-mixing rejection — a legacy bracket
     // quantifier beside a GPM postfix form inside the comprehension —
     // fires whatever quantifier the enclosing clause carries. Both
@@ -626,7 +753,7 @@ fn test_pattern_comprehension_with_inline_node_predicate() {
     let Clause::Return(ret) = &stmt.clauses[0] else {
         panic!("expected return");
     };
-    let Expr::PatternComprehension(pc) = &ret.items[0].expr else {
+    let ExprKind::PatternComprehension(pc) = &ret.items[0].expr.kind else {
         panic!(
             "expected pattern comprehension, got {:?}",
             ret.items[0].expr
@@ -647,7 +774,10 @@ fn test_pattern_comprehension_predicate_references_later_element() {
     let Clause::Return(ret) = &stmt.clauses[0] else {
         panic!("expected return");
     };
-    assert!(matches!(&ret.items[0].expr, Expr::PatternComprehension(_)));
+    assert!(matches!(
+        &ret.items[0].expr.kind,
+        ExprKind::PatternComprehension(_)
+    ));
 }
 
 #[test]
@@ -659,10 +789,16 @@ fn test_pattern_comprehension_where_label_expression() {
     let Clause::Return(ret) = &stmt.clauses[1] else {
         panic!("expected return");
     };
-    let Expr::PatternComprehension(pc) = &ret.items[0].expr else {
+    let ExprKind::PatternComprehension(pc) = &ret.items[0].expr.kind else {
         panic!("expected pattern comprehension");
     };
-    assert!(matches!(pc.where_expr, Some(Expr::HasLabel(_))));
+    assert!(matches!(
+        pc.where_expr,
+        Some(Expr {
+            kind: ExprKind::HasLabel(_),
+            ..
+        })
+    ));
 }
 
 #[test]

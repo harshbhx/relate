@@ -91,7 +91,7 @@ pub const PATTERN_ENGINE: &str = "PatternEngine";
 /// constants, and the mapping is pinned by `relate`'s
 /// `decline_and_start_reason_names_match_the_wire_tables`, like the start
 /// reasons and the run-time declines.
-pub const KERNEL_RUNGS: [&str; 3] = KernelRungWire::NAMES;
+pub const KERNEL_RUNGS: [&str; 4] = KernelRungWire::NAMES;
 /// Whether the clause ran ADR-0468's batch scan/filter/project chain
 /// over `Chunk` (LABS-359) — emitted only when true (like the start
 /// trio's presence-only-when-walked), with the metric set.
@@ -122,14 +122,14 @@ pub const HASH_JOIN_GROUP_KEYS: [&str; 3] = [
     HASH_JOIN_PROBE_ROWS,
     SEMI_MASK_REJECTED,
 ];
-/// Vector scans the packed matrix answered (ADR-0705). Emitted with the
-/// vector-scan group only when a scan ran on the clause.
-pub const VECTOR_SCAN_MATRIX: &str = "VectorScanMatrix";
-/// Vector scans the `Value` sweep answered (the matrix declined). Emitted
-/// with the group whenever a scan ran (including when 0).
+/// Vector scans the exact `Value` sweep answered (the companion declined or
+/// is off). Emitted with the group whenever a scan ran (including when 0).
 pub const VECTOR_SCAN_VALUE: &str = "VectorScanValue";
-/// The vector-scan group keys, in canonical wire order (matrix, value).
-pub const VECTOR_SCAN_GROUP_KEYS: [&str; 2] = [VECTOR_SCAN_MATRIX, VECTOR_SCAN_VALUE];
+/// Vector scans the binary companion pruned and an exact rerank answered
+/// (ADR-0424). Emitted with the group whenever a scan ran (including when 0).
+pub const VECTOR_SCAN_COMPANION: &str = "VectorScanCompanion";
+/// The vector-scan group keys, in canonical wire order (value, companion).
+pub const VECTOR_SCAN_GROUP_KEYS: [&str; 2] = [VECTOR_SCAN_VALUE, VECTOR_SCAN_COMPANION];
 /// The frontier family's run counters (ADR-0478): the BFS's edge
 /// visits, completed levels, and accepted endpoints — emitted only
 /// when the family ran the clause (`levels > 0`), the three together

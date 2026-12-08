@@ -14,9 +14,14 @@ use chrono::{NaiveDateTime, NaiveTime};
 
 use crate::{Error, Result};
 
-use super::arith::{civil_add_months, month_index, ymd_from_days, Ymd};
-use super::zone::{add_offset, sub_offset, zone_offset_at, zone_region};
-use super::{range_err, time_to_nanos, utc_time_nanos, Temporal, NANOS_PER_DAY};
+use super::arith::{
+    civil_add_months, month_index, ymd_from_days, zoned_civil_step, CivilUnit, Ymd,
+};
+use super::zone::{
+    add_offset, calendar_zone, frame_offset_at_utc, resolve_frame, sub_offset, zone_offset_at,
+    zone_region, OverlapPolicy,
+};
+use super::{range_err, time_to_nanos, utc_epoch_nanos, utc_time_nanos, Temporal, NANOS_PER_DAY};
 
 fn utc_in_zone(local: NaiveDateTime, zone: &str) -> Option<NaiveDateTime> {
     // The single-or-earliest rule is the exported resolver (ADR-0178); its
@@ -26,25 +31,51 @@ fn utc_in_zone(local: NaiveDateTime, zone: &str) -> Option<NaiveDateTime> {
     sub_offset(local, offset).ok()
 }
 
+/// The time of day `tm` on `ctx`'s wall date: the date a time of day
+/// borrows from the dated side of its pair.
+fn on_ctx_date(tm: NaiveTime, ctx: &Temporal) -> Option<NaiveDateTime> {
+    Some(wall_dt(ctx)?.date().and_time(tm))
+}
+
 /// `t` read at the zone the pair classified (`zone`), anchored to `ctx`'s
-/// wall date when `t` is a bare time of day.
+/// wall date when `t` is a local time of day. An offset time never reaches
+/// this reader: [`PairDomain::TimeInstant`] owns it ([`offset_instant`]);
+/// nor does a date or local datetime, whose pairs with a datetime step
+/// the zoned pair's local timeline ([`PairDomain::ZonedPair`]).
 fn as_utc_instant(t: &Temporal, ctx: &Temporal, zone: &str) -> Option<NaiveDateTime> {
     match t {
+        Temporal::LocalTime(tm) => utc_in_zone(on_ctx_date(*tm, ctx)?, zone),
         Temporal::DateTime { utc, .. } => Some(*utc),
-        Temporal::Date(d) => utc_in_zone(d.and_time(NaiveTime::MIN), zone),
-        Temporal::LocalDateTime(dt) => utc_in_zone(*dt, zone),
-        Temporal::LocalTime(tm) => utc_in_zone(wall_dt(ctx)?.date().and_time(*tm), zone),
+        Temporal::Date(_)
+        | Temporal::LocalDateTime(_)
+        | Temporal::Time { .. }
+        | Temporal::Duration { .. }
+        | Temporal::CivilDate { .. }
+        | Temporal::CivilDateTime { .. }
+        | Temporal::CivilZoned(_) => None,
+    }
+}
+
+/// The UTC instant of an offset-carrying operand: a datetime's own, or an
+/// offset time read at its own offset on `ctx`'s wall date
+/// ([`on_ctx_date`]).
+fn offset_instant(t: &Temporal, ctx: &Temporal) -> Option<NaiveDateTime> {
+    match t {
+        Temporal::DateTime { utc, .. } => Some(*utc),
         Temporal::Time { time, offset } => {
-            let local = wall_dt(ctx)?.date().and_time(*time);
+            let local = on_ctx_date(*time, ctx)?;
             // checked_neg: a user-parsed offset can be exactly i32::MIN, and
             // that reading stays a typed no-reading error (pinned by
             // `temporal_arith_out_of_range_errors_not_panics`).
             add_offset(local, offset.checked_neg()?).ok()
         }
-        Temporal::Duration { .. }
+        Temporal::Date(_)
+        | Temporal::LocalDateTime(_)
+        | Temporal::LocalTime(_)
         | Temporal::CivilDate { .. }
         | Temporal::CivilDateTime { .. }
-        | Temporal::CivilZoned(_) => None,
+        | Temporal::CivilZoned(_)
+        | Temporal::Duration { .. } => None,
     }
 }
 
@@ -63,10 +94,83 @@ fn wall_dt(t: &Temporal) -> Option<NaiveDateTime> {
     }
 }
 
-fn utc_dt(t: &Temporal) -> Option<NaiveDateTime> {
-    match t {
-        Temporal::DateTime { utc, .. } => Some(*utc),
-        other => wall_dt(other),
+/// The zone a pair with a `datetime` side is read in — the zoned
+/// operand's own zone-ness, the start's when both are zoned: the
+/// tz-database `calendar` its zone spelling resolves through (the
+/// resolution set: an IANA region or one of the database's single-word
+/// names), or — `None`, an offset-completable spelling — its own fixed
+/// `offset`.
+#[derive(Clone, Copy)]
+struct Frame<'a> {
+    calendar: Option<&'a str>,
+    offset: i32,
+}
+
+impl Frame<'_> {
+    /// The wall clock the UTC instant `utc` reads at this frame. The
+    /// offset is the one [`frame_offset_at_utc`] policy the additive
+    /// family's sub-day tail shares — an instant names exactly one offset
+    /// in a calendar zone, so no gap or overlap policy applies — and the
+    /// end operand's instant reaches the calendar pair through here.
+    fn wall_at(self, utc: NaiveDateTime) -> Option<NaiveDateTime> {
+        let offset = frame_offset_at_utc(self.calendar, self.offset, utc).ok()?;
+        add_offset(utc, offset).ok()
+    }
+}
+
+/// One operand of a pair with a `datetime` side, in the form the
+/// reference engine's stepper holds it between unit steps.
+#[derive(Clone, Copy)]
+enum PairSide {
+    /// A `localdatetime`, or a `date` at midnight: a wall clock with no
+    /// offset of its own. It steps on the naive calendar and is attached
+    /// to the pair's frame afresh at every reading ([`resolve_frame`] at the
+    /// earliest occurrence), so
+    /// a stepped clock that left a DST gap reads its own wall time, never
+    /// the original's shifted one.
+    Naive(NaiveDateTime),
+    /// A `datetime`: its UTC instant and its own offset. It steps on its
+    /// zone's local timeline ([`zoned_civil_step`]).
+    Zoned { utc: NaiveDateTime, offset: i32 },
+}
+
+impl PairSide {
+    /// The side's wall clock and offset at `frame`: a zoned side's own,
+    /// a naive side attached to the frame.
+    fn attach(self, frame: Frame<'_>) -> Option<(NaiveDateTime, i32)> {
+        match self {
+            Self::Naive(wall) => {
+                resolve_frame(wall, frame.calendar, frame.offset, OverlapPolicy::Earliest).ok()
+            }
+            Self::Zoned { utc, offset } => Some((add_offset(utc, offset).ok()?, offset)),
+        }
+    }
+
+    /// The side's UTC instant at `frame`.
+    fn instant(self, frame: Frame<'_>) -> Option<NaiveDateTime> {
+        match self {
+            Self::Naive(_) => {
+                let (wall, offset) = self.attach(frame)?;
+                sub_offset(wall, offset).ok()
+            }
+            Self::Zoned { utc, .. } => Some(utc),
+        }
+    }
+
+    /// The side shifted by one calendar unit — the reference engine's
+    /// `plus` on the operand's own type: a naive wall clock on the naive
+    /// calendar, a zoned one on its zone's local timeline (a DST gap
+    /// shifts the stepped clock forward, an overlap keeps its offset
+    /// while it stays valid). Only the start operand steps, and a zoned
+    /// start is the frame's own zone.
+    fn step(self, frame: Frame<'_>, unit: CivilUnit) -> Option<Self> {
+        match self {
+            Self::Naive(wall) => Some(Self::Naive(unit.shift(wall).ok()?)),
+            Self::Zoned { utc, offset } => {
+                let (utc, offset) = zoned_civil_step(utc, offset, frame.calendar, unit).ok()?;
+                Some(Self::Zoned { utc, offset })
+            }
+        }
     }
 }
 
@@ -107,6 +211,11 @@ fn time_nanos_of(t: &Temporal, as_utc: bool) -> Option<i64> {
 /// read, and the whole-span `span_days` / `span_nanos` that `Days` and
 /// `Seconds` read. Each producer computes every field once; only
 /// [`shaped_duration`] selects, so no producer pre-projects for a unit.
+/// The two spans may read different timelines: the naive domains read
+/// both off the pair's own, while the zoned-pair stepper
+/// ([`zoned_pair_duration`]) reads `span_days` off the local pair and
+/// `span_nanos` off the instants — the reference engine's per-unit
+/// answers.
 struct BetweenFields {
     months: i64,
     /// Producer-bounded: the epoch-day remainder after the month step
@@ -120,14 +229,15 @@ struct BetweenFields {
 }
 
 impl BetweenFields {
-    /// A difference that is entirely sub-day nanoseconds (the time-of-day
-    /// domain): no months, no whole days.
+    /// A difference that is entirely nanoseconds (a pair with a time-of-day
+    /// side): no calendar months or days in the decomposition; the `Days`
+    /// unit reads the whole days the span covers, truncated toward zero.
     fn from_nanos(nanos: i128) -> Self {
         Self {
             months: 0,
             days: 0,
             nanos,
-            span_days: 0,
+            span_days: nanos / NANOS_PER_DAY,
             span_nanos: nanos,
         }
     }
@@ -283,14 +393,33 @@ fn crossed_day_parts(a: CivilParts, b: CivilParts) -> CivilParts {
     }
 }
 
-/// The calendar difference between two date-like parts — the one
-/// decomposition every domain lowers into: the chrono-range domains
-/// through [`datetime_parts`] ([`calendar_duration`]), the unbounded
-/// civil pair directly ([`PairDomain::Civil`]). The one crossing
-/// adjustment ([`crossed_day_parts`]), the [`months_between`] count over
-/// it, the clamped month step ([`civil_add_months`]), the day remainder
-/// to the crossed end, and the exact sub-day remainder; the whole-span
-/// magnitudes feed the `Days` and `Seconds` units.
+/// The whole months from `a` to `b` — java.time's `LocalDateTime.until(b,
+/// MONTHS)`: the [`months_between`] count over the crossing-adjusted end
+/// ([`crossed_day_parts`]). Unbounded i64 years: the count is i128,
+/// checked into the Duration field's i64.
+fn months_until(a: CivilParts, b: CivilParts) -> Result<i64> {
+    i64::try_from(months_between(a, crossed_day_parts(a, b))).map_err(|_| range_err())
+}
+
+/// The whole days from `a` to `b` — java.time's `LocalDateTime.until(b,
+/// DAYS)`: the day count to the crossing-adjusted end
+/// ([`crossed_day_parts`]), so a day counts only once `b`'s time of day
+/// has covered `a`'s.
+fn days_until(a: CivilParts, b: CivilParts) -> i128 {
+    crossed_day_parts(a, b).date.epoch_days() - a.date.epoch_days()
+}
+
+/// The calendar difference between two date-like parts on their own
+/// timeline — the one decomposition every naive domain lowers into: the
+/// chrono-range domains through [`datetime_parts`]
+/// ([`calendar_duration`]), the unbounded civil pair directly
+/// ([`PairDomain::Civil`]). The one crossing adjustment
+/// ([`crossed_day_parts`]), the [`months_until`] count over it, the
+/// clamped month step ([`civil_add_months`]), the day remainder to the
+/// crossed end, and the exact sub-day remainder; the whole-span
+/// magnitudes feed the `Days` and `Seconds` units. The zoned-pair
+/// stepper ([`zoned_pair_duration`]) reads the same month and day counts
+/// on its own timeline.
 ///
 /// A raw day-of-month difference used to shape the civil path's month-end
 /// spans as `P1M-2D` (`+…-01-31 → +…-02-29`) and cross-sign spans as
@@ -301,9 +430,7 @@ fn calendar_fields(a: CivilParts, b: CivilParts) -> Result<BetweenFields> {
     // the sub-day remainder all read `b` at the day the pair's time of
     // day crosses ([`crossed_day_parts`]).
     let end = crossed_day_parts(a, b);
-    // Unbounded i64 years: the month count and the spans are i128, the
-    // month count checked into the Duration field's i64.
-    let months = i64::try_from(months_between(a, end)).map_err(|_| range_err())?;
+    let months = months_until(a, b)?;
     // The clamped month step lands the calendar month; the time of day is
     // `a`'s own — a month step never changes it.
     let after_m = civil_add_months(a.date, months)?;
@@ -344,11 +471,28 @@ enum PairDomain<'a> {
     /// pair with no date at all, whose month- and day-sized units are
     /// undefined.
     TimeOnly { as_utc: bool, both_times: bool },
-    /// Compare at `zone`, the pair's first IANA region, anchored to `ctx`'s
-    /// wall date for a bare time of day.
+    /// An offset time against a datetime: the time borrows the datetime's
+    /// wall date (`ctx`) at its own offset, and the instant span between
+    /// the two is the difference, all nanoseconds — the time side has no
+    /// date to decompose months or days from.
+    TimeInstant { ctx: &'a Temporal },
+    /// A `datetime` against a `datetime`, a `date` or a `localdatetime`
+    /// — at least one side carrying zone-ness of its own (a named zone,
+    /// an offset, or no zone at all): the pair steps the start's local
+    /// timeline ([`zoned_pair_duration`]), never the UTC instants'
+    /// calendar. `frame` is the zoned operand's zone (the start's when
+    /// both are zoned) — the zone a naive side attaches to and the end
+    /// reads at — and `a`/`b` the operands in stepper form, extracted
+    /// once at the classification so the consumer never re-matches the
+    /// values.
+    ZonedPair {
+        frame: Frame<'a>,
+        a: PairSide,
+        b: PairSide,
+    },
+    /// A local time against an IANA-zoned datetime (`ctx`): compare at
+    /// `zone`, the time anchored to `ctx`'s wall date.
     Zoned { zone: &'a str, ctx: &'a Temporal },
-    /// Both operands are zoned without an IANA region: compare UTC instants.
-    Instant,
     /// Neither operand is zoned: compare naive wall clocks.
     Wall,
 }
@@ -359,9 +503,23 @@ enum OperandShape<'a> {
     /// A time of day; `zoned` distinguishes `Temporal::Time` (an
     /// offset-carrying time) from `Temporal::LocalTime`.
     Time { zoned: bool },
-    /// A `Temporal::DateTime`; `zone` is the IANA region it names, if any.
-    DateTime { zone: Option<&'a str> },
-    /// A date, local datetime, civil value or duration.
+    /// A `Temporal::DateTime` with everything its pairs read: `zone` the
+    /// named-zone id the transport carries (the IANA region it names; the
+    /// tz-database single-word names and the offset spellings carry none,
+    /// ADR-0325), `frame` the zone a pair it frames is read in — the
+    /// tz-database calendar the zone spelling resolves through
+    /// ([`calendar_zone`], the resolution set — the single-word names
+    /// included) and the value's own offset — and `side` the value in
+    /// stepper form, both built once here so no arm rebuilds them.
+    DateTime {
+        zone: Option<&'a str>,
+        frame: Frame<'a>,
+        side: PairSide,
+    },
+    /// A chrono-range date (at midnight) or local datetime: its wall
+    /// clock.
+    Naive(NaiveDateTime),
+    /// A civil value or duration.
     Other,
 }
 
@@ -369,12 +527,22 @@ fn operand_shape(t: &Temporal) -> OperandShape<'_> {
     match t {
         Temporal::LocalTime(_) => OperandShape::Time { zoned: false },
         Temporal::Time { .. } => OperandShape::Time { zoned: true },
-        Temporal::DateTime { zone, .. } => OperandShape::DateTime {
+        Temporal::DateTime {
+            zone, offset, utc, ..
+        } => OperandShape::DateTime {
             zone: zone_region(zone.as_deref()),
+            frame: Frame {
+                calendar: calendar_zone(zone.as_deref()),
+                offset: *offset,
+            },
+            side: PairSide::Zoned {
+                utc: *utc,
+                offset: *offset,
+            },
         },
-        Temporal::Date(_)
-        | Temporal::CivilDate { .. }
-        | Temporal::LocalDateTime(_)
+        Temporal::Date(d) => OperandShape::Naive(d.and_time(NaiveTime::MIN)),
+        Temporal::LocalDateTime(dt) => OperandShape::Naive(*dt),
+        Temporal::CivilDate { .. }
         | Temporal::CivilDateTime { .. }
         | Temporal::CivilZoned(_)
         | Temporal::Duration { .. } => OperandShape::Other,
@@ -395,30 +563,66 @@ fn pair_domain<'a>(a: &'a Temporal, b: &'a Temporal) -> PairDomain<'a> {
             as_utc: za && zb,
             both_times: true,
         },
-        // A time of day against a non-IANA datetime: the nanos are read at
-        // UTC when the time side is `Temporal::Time` (the datetime side is
-        // always zoned).
-        (Time { zoned }, DateTime { zone: None }) | (DateTime { zone: None }, Time { zoned }) => {
-            PairDomain::TimeOnly {
-                as_utc: zoned,
-                both_times: false,
-            }
-        }
-        // A time of day against a date-like value: never at UTC.
-        (Time { .. }, Other) | (Other, Time { .. }) => PairDomain::TimeOnly {
+        // An offset time against any datetime: the time takes the
+        // datetime's date, keeping its own offset, and the pair compares
+        // instants — never times of day, which drop the date the offset
+        // shift can cross.
+        (Time { zoned: true }, DateTime { .. }) => PairDomain::TimeInstant { ctx: b },
+        (DateTime { .. }, Time { zoned: true }) => PairDomain::TimeInstant { ctx: a },
+        // A local time against a non-IANA datetime, or any time of day
+        // against a date-like value: wall-clock nanos, never at UTC.
+        (Time { zoned: false }, DateTime { zone: None, .. })
+        | (DateTime { zone: None, .. }, Time { zoned: false })
+        | (Time { .. }, Naive(_) | Other)
+        | (Naive(_) | Other, Time { .. }) => PairDomain::TimeOnly {
             as_utc: false,
             both_times: false,
         },
-        // An IANA-zoned datetime reads the pair at its zone; the first
-        // operand wins when both name one.
-        (DateTime { zone: Some(zone) }, _) => PairDomain::Zoned { zone, ctx: a },
-        (_, DateTime { zone: Some(zone) }) => PairDomain::Zoned { zone, ctx: b },
-        // Both sides zoned without an IANA region: compare UTC instants.
-        (DateTime { zone: None }, DateTime { zone: None }) => PairDomain::Instant,
-        // The remaining pairs hold at most one zoned side: wall clocks.
-        (DateTime { zone: None }, Other) | (Other, DateTime { zone: None }) | (Other, Other) => {
-            PairDomain::Wall
-        }
+        // A local time against an IANA-zoned datetime reads the pair at
+        // its zone.
+        (
+            Time { zoned: false },
+            DateTime {
+                zone: Some(zone), ..
+            },
+        ) => PairDomain::Zoned { zone, ctx: b },
+        (
+            DateTime {
+                zone: Some(zone), ..
+            },
+            Time { zoned: false },
+        ) => PairDomain::Zoned { zone, ctx: a },
+        // A `datetime` start against a `datetime`, `date` or
+        // `localdatetime` end: the pair steps the start's local timeline,
+        // framed by the start's own zone-ness — the tz-database calendar
+        // its zone spelling resolves through (the resolution set: an IANA
+        // region or one of the database's single-word names, where the
+        // transport id the `zone` field carries drops the single-word
+        // set), or its own offset for the offset-completable spellings.
+        (DateTime { frame, side, .. }, DateTime { side: end, .. }) => PairDomain::ZonedPair {
+            frame,
+            a: side,
+            b: end,
+        },
+        (DateTime { frame, side, .. }, Naive(wall)) => PairDomain::ZonedPair {
+            frame,
+            a: side,
+            b: PairSide::Naive(wall),
+        },
+        // A `date` or `localdatetime` start against a `datetime` end: the
+        // naive start attaches to the end's zone-ness, which frames the
+        // pair.
+        (Naive(wall), DateTime { frame, side, .. }) => PairDomain::ZonedPair {
+            frame,
+            a: PairSide::Naive(wall),
+            b: side,
+        },
+        // The remaining pairs hold no `datetime` with a reading beside
+        // them: wall clocks (a civil value or duration has none, the
+        // typed no-reading error).
+        (Naive(_) | Other, Naive(_) | Other)
+        | (DateTime { .. }, Other)
+        | (Other, DateTime { .. }) => PairDomain::Wall,
     }
 }
 
@@ -446,6 +650,72 @@ fn calendar_duration(da: NaiveDateTime, db: NaiveDateTime, unit: BetweenUnit) ->
     )
 }
 
+/// The difference across a pair with a `datetime` side — the reference
+/// engine's stepper, the inverse of its `datetime + duration` split: the
+/// calendar units step the start's local timeline, the sub-day tail
+/// moves the instant. Each unit reads the pair at `frame` (a naive side
+/// attached to it, the end's instant read at it): the month count over
+/// [the start's wall clock, the end's], the start stepped by the months,
+/// the day count over [the stepped start's wall clock, the end's], the
+/// start stepped by the days, and the sub-day remainder as the true
+/// instant distance from that stepped start to the end. Every step reads
+/// the stepped start afresh, so a month step landing in a DST gap counts
+/// its days from the shifted clock (`Jan 29 02:30 → Mar 30 03:00`, both
+/// `[Europe/Stockholm]`, is `P2MT23H30M`), and a naive start keeps its
+/// own wall clock between steps (`localdatetime('2026-03-29T02:30')` →
+/// `Mar 30 04:00[Europe/Stockholm]` is `P1DT1H30M`).
+///
+/// A DST-crossing or offset-shifted pair therefore answers its local
+/// calendar, not the UTC instants' (`Sep 25 12:00+02:00 → Nov 25
+/// 12:00+01:00`, both `[Europe/Stockholm]`, is `P2M`, not `P2MT1H`;
+/// `localdatetime('2026-03-28T01:00') → Mar 30 04:00[Europe/Stockholm]`
+/// is `P2DT3H`, not the instants' `P2DT2H`), while a pair of instants
+/// that differ only in zone still answers zero and a spring-forward day
+/// still answers its elapsed hours (`01:00+01:00 → 04:00+02:00` is
+/// `PT2H`, never the wall `PT3H`). `Months` reads the month count,
+/// `Days` the unstepped pair's whole local days, `Seconds` the instant
+/// span. A side whose wall clock leaves chrono's range has no local
+/// timeline to decompose on: the typed `duration.between` no-reading,
+/// never a fabricated reading.
+fn zoned_pair_duration(
+    frame: Frame<'_>,
+    a: PairSide,
+    b: PairSide,
+    unit: BetweenUnit,
+) -> Result<Temporal> {
+    let local = |side: PairSide| Some(datetime_parts(side.attach(frame)?.0));
+    let b_utc = b.instant(frame).ok_or_else(between_err)?;
+    let end = datetime_parts(frame.wall_at(b_utc).ok_or_else(between_err)?);
+    let start = local(a).ok_or_else(between_err)?;
+    let months = months_until(start, end)?;
+    let after_months = a
+        .step(frame, CivilUnit::Months(months))
+        .ok_or_else(between_err)?;
+    let days = days_until(local(after_months).ok_or_else(between_err)?, end);
+    let days = i64::try_from(days).map_err(|_| range_err())?;
+    let stepped = after_months
+        .step(frame, CivilUnit::Days(days))
+        .ok_or_else(between_err)?;
+    let stepped_utc = stepped.instant(frame).ok_or_else(between_err)?;
+    let a_utc = a.instant(frame).ok_or_else(between_err)?;
+    shaped_duration(
+        // The spans the stepper owns: the sub-day remainder on the
+        // instant timeline (the stepped start is within a day of the
+        // end's local reading, so it stays inside one day of nanoseconds
+        // plus the offset change across it), the unstepped pair's whole
+        // local days, and the whole instant span — where the naive
+        // domains read the parts' own nanoseconds for both spans.
+        BetweenFields {
+            months,
+            days,
+            nanos: utc_epoch_nanos(b_utc) - utc_epoch_nanos(stepped_utc),
+            span_days: days_until(start, end),
+            span_nanos: utc_epoch_nanos(b_utc) - utc_epoch_nanos(a_utc),
+        },
+        unit,
+    )
+}
+
 pub fn duration_between_unit(a: &Temporal, b: &Temporal, unit: BetweenUnit) -> Result<Temporal> {
     match pair_domain(a, b) {
         PairDomain::Civil {
@@ -465,14 +735,16 @@ pub fn duration_between_unit(a: &Temporal, b: &Temporal, unit: BetweenUnit) -> R
                 unit,
             )
         }
+        PairDomain::TimeInstant { ctx } => {
+            let (da, db) = map_pair(a, b, |t| offset_instant(t, ctx))?;
+            let span = (db - da).num_nanoseconds().ok_or_else(range_err)?;
+            shaped_duration(BetweenFields::from_nanos(i128::from(span)), unit)
+        }
         PairDomain::Zoned { zone, ctx } => {
             let (da, db) = map_pair(a, b, |t| as_utc_instant(t, ctx, zone))?;
             calendar_duration(da, db, unit)
         }
-        PairDomain::Instant => {
-            let (da, db) = map_pair(a, b, utc_dt)?;
-            calendar_duration(da, db, unit)
-        }
+        PairDomain::ZonedPair { frame, a, b } => zoned_pair_duration(frame, a, b, unit),
         PairDomain::Wall => {
             let (da, db) = map_pair(a, b, wall_dt)?;
             calendar_duration(da, db, unit)

@@ -135,6 +135,7 @@ fn suffix_keeps(source: &Source, suffix: &[Clause]) -> bool {
         suffix,
         &mut |clause| row_read |= call_scope_reads_row(clause, source),
         &mut |expr| note(expr, source, &mut hits),
+        &mut |_| {},
     );
     row_read || hits.reads || hits.vars > hits.bases
 }
@@ -292,13 +293,18 @@ mod strip_plan_tests {
     fn call(scope: CallScope) -> Clause {
         Clause::CallSubquery {
             query: Box::new(Query {
-                parts: vec![SingleQuery { clauses: vec![] }],
+                value_defs: vec![],
+                parts: vec![SingleQuery {
+                    value_defs: vec![],
+                    clauses: vec![],
+                }],
                 union_all: vec![],
                 next: None,
             }),
             optional: false,
             scope,
             in_transactions: None,
+            origin: relate_ir::CallOrigin::Written,
         }
     }
 

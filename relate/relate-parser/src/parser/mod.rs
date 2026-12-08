@@ -8,7 +8,7 @@ mod side_effects;
 mod speculation;
 
 use comprehension_where::{ComprehensionWhereContext, PipeScan};
-use side_effects::{LabelMixFlags, LabelMixTarget, PatternSideEffectFlags, QuantifierForms};
+use side_effects::{LabelMixFlags, LabelMixTarget, PatternSideEffectFlags};
 use speculation::{ProbeGate, Speculation};
 
 // `pub(crate)` beyond the parser module for the statement normalizer
@@ -123,7 +123,26 @@ pub(crate) fn parse_expression_str_with_options(
     input: &str,
     options: crate::lexer::ParseOptions,
 ) -> ParseResult<Expr> {
+    parse_expression_text(input, options, true)
+}
+
+/// The interpolation-embed sub-parse: [`parse_expression_str_with_options`]
+/// with every node left unspanned, since the fragment's offsets are not
+/// positions in the statement (ADR-0800).
+pub(crate) fn parse_embedded_expression_str(
+    input: &str,
+    options: crate::lexer::ParseOptions,
+) -> ParseResult<Expr> {
+    parse_expression_text(input, options, false)
+}
+
+fn parse_expression_text(
+    input: &str,
+    options: crate::lexer::ParseOptions,
+    spans: bool,
+) -> ParseResult<Expr> {
     let mut parser = Parser::new(input, "expression text", options)?;
+    parser.spans = spans;
     let expr = parser.parse_expression()?;
     if parser.peek().ty != TokenType::EOF {
         return Err(parser
@@ -317,6 +336,12 @@ struct Parser<'a> {
     /// entry point's options; never mutated mid-parse, so nested and
     /// speculative parses all observe one dialect.
     options: crate::lexer::ParseOptions,
+    /// Whether token offsets are statement positions, so expression nodes
+    /// carry spans (ADR-0800). `false` only for an interpolation embed's
+    /// fragment, lexed apart from the statement with its escapes resolved:
+    /// its offsets would point into the wrong text, so its nodes stay
+    /// unspanned.
+    spans: bool,
     /// Which label-mixing accumulator the clause being parsed feeds (see
     /// [`LabelMixTarget`]). Saved and restored around each clause so a
     /// nested subquery body's clauses choose their own side.
@@ -456,6 +481,7 @@ impl<'a> Parser<'a> {
             speculation: Speculation::default(),
             pattern_element_depth: 0,
             options,
+            spans: true,
         })
     }
 
@@ -610,71 +636,13 @@ impl<'a> Parser<'a> {
     /// Returns Some("name") for Variable("name"), or Some("a.b") for nested property accesses
     /// on variables that look like namespace paths.
     fn extract_namespace(expr: &Expr) -> Option<String> {
-        match expr {
-            Expr::Variable(name) => Some(name.with_str(str::to_owned)),
-            Expr::Property(prop) => {
+        match &expr.kind {
+            ExprKind::Variable(name) => Some(name.with_str(str::to_owned)),
+            ExprKind::Property(prop) => {
                 Self::extract_namespace(&prop.expr).map(|ns| format!("{}.{}", ns, prop.property))
             }
             _ => None,
         }
-    }
-
-    fn expect(&mut self, ty: TokenType) -> ParseResult<Token<'a>> {
-        let tok = self.next_token();
-        if tok.ty != ty {
-            return Err(self.expected_token_error(ty, &tok));
-        }
-        Ok(tok)
-    }
-
-    /// The `expected <ty>, got <tok>` error at `tok`, shared by every
-    /// single-token expectation.
-    fn expected_token_error(&self, ty: TokenType, tok: &Token) -> ParseError {
-        self.error_at_token(
-            tok,
-            format!("expected {:?}, got {:?} ({:?})", ty, tok.literal, tok.ty),
-        )
-    }
-
-    /// Like [`Parser::expect`] but tags the raised error with a specific
-    /// openCypher-TCK error *detail* name. Used at grammar positions
-    /// where a mismatch has a more precise classification than the generic
-    /// `UnexpectedSyntax` — e.g. the closing `]` of a relationship pattern
-    /// (`InvalidRelationshipPattern`).
-    fn expect_detail(&mut self, ty: TokenType, detail: &'static str) -> ParseResult<Token<'a>> {
-        let tok = self.next_token();
-        if tok.ty != ty {
-            return Err(self.expected_token_error(ty, &tok).with_detail(detail));
-        }
-        Ok(tok)
-    }
-
-    fn error(&self, msg: impl Into<String>) -> ParseError {
-        let tok = self.peek();
-        self.error_at_token(tok, msg)
-    }
-
-    fn error_at_token(&self, tok: &Token, msg: impl Into<String>) -> ParseError {
-        let err = ParseError::new(msg, tok.line, tok.col).with_source(self.source);
-        // A lexer error token (malformed number/unicode literal) carries the
-        // specific openCypher-TCK error *detail* it should surface — propagate
-        // it so the raised parse error reports e.g. `InvalidNumberLiteral`
-        // instead of the generic `UnexpectedSyntax`. Non-error
-        // tokens carry no detail, so this is a no-op for the common case.
-        match tok.detail {
-            Some(detail) => err.with_detail(detail),
-            None => err,
-        }
-    }
-
-    /// A violated parser-internal invariant (e.g. the `parse_postfix`
-    /// namespace-call state machine reaching a state the memoized scan's
-    /// verdict rules out). The query engine's contract is typed errors,
-    /// never panics, so even a "cannot happen" state surfaces as a typed
-    /// parse error whose message marks it as an internal bug rather than a
-    /// user-syntax problem.
-    fn internal_error(&self, msg: impl Into<String>) -> ParseError {
-        self.error(format!("internal parser error: {}", msg.into()))
     }
 
     // ---- Top level ----
@@ -879,6 +847,10 @@ mod annotations;
 mod case;
 mod clauses;
 mod definitions;
+// The error-construction family (`expect`/`expect_detail`, the error
+// constructors) — one child-module impl block so the hub stays under
+// the 1k-line gate (LABS-311).
+mod errors;
 mod expressions;
 mod interp;
 mod is_predicate;
@@ -897,8 +869,10 @@ pub use patterns::selector_is_selective;
 mod schema;
 mod search;
 mod show;
+mod spans;
 mod statement;
 mod types;
+mod value_defs;
 
 // The map-literal key grammar lives in its own leaf; imported here so
 // the subtree's `use super::*` glob imports see it unchanged.

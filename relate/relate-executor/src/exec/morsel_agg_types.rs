@@ -7,7 +7,7 @@ use relate_ir::{classify_aggregate, var_prop_named, AggregateKind, Expr};
 use relate_names::{NamedToken, SmallName};
 
 use crate::distinct_set::DistinctSet;
-use crate::eval::{expr_vars, extreme_offer, Extreme, SumAcc};
+use crate::eval::{expr_vars, extreme_offer, Aggregate, Extreme, SumAcc};
 use crate::overlay::{ExecGraph, RetainedTotal};
 
 use super::kernels::matcher::Chain;
@@ -136,6 +136,26 @@ impl AggSpec {
         }
     }
 
+    /// Heap bytes owned by boxed `DistinctAcc` allocations created when
+    /// constructing an `AggAccum` for this spec (0 for non-distinct or
+    /// `HashSet`-backed specs).
+    pub(super) fn boxed_distinct_bytes(&self) -> u64 {
+        let boxed = matches!(
+            self,
+            Self::CountNodeProp { distinct: true, .. }
+                | Self::CountExpr { distinct: true, .. }
+                | Self::SumNodeProp { distinct: true, .. }
+                | Self::AvgNodeProp { distinct: true, .. }
+                | Self::CollectNode { distinct: true, .. }
+                | Self::CollectNodeProp { distinct: true, .. }
+        );
+        if boxed {
+            std::mem::size_of::<DistinctAcc>() as u64
+        } else {
+            0
+        }
+    }
+
     /// Whether this aggregate only counts matched rows without inspecting
     /// properties or distinct values (so `O(1)` degree counts can feed it
     /// directly, ADR-0739).
@@ -152,6 +172,21 @@ impl AggSpec {
                     ..
                 }
         )
+    }
+
+    /// Whether per-worker partial accumulators can be merged deterministically
+    /// across threads without distinct sets or order-sensitive list collection.
+    pub(super) fn is_parallel_mergeable(&self) -> bool {
+        match self {
+            Self::CountStar | Self::MinNodeProp { .. } | Self::MaxNodeProp { .. } => true,
+            Self::CountNode { distinct, .. }
+            | Self::CountNodeProp { distinct, .. }
+            | Self::CountRel { distinct, .. }
+            | Self::CountExpr { distinct, .. }
+            | Self::SumNodeProp { distinct, .. }
+            | Self::AvgNodeProp { distinct, .. } => !distinct,
+            Self::CollectNode { .. } | Self::CollectNodeProp { .. } => false,
+        }
     }
 }
 
@@ -262,19 +297,34 @@ pub(super) struct DistinctAcc {
     pub(super) set: DistinctSet,
 }
 
+impl DistinctAcc {
+    /// The one `bool` → optional-distinct-seed mapping the aggregate
+    /// specs share — a `DISTINCT` spelling seeds the seen-set, a plain
+    /// call keeps none — so the Sum, Avg and Collect constructions
+    /// cannot drift apart on it. Boxed so non-distinct `AggAccum` seats
+    /// stay compact.
+    fn maybe(distinct: bool) -> Option<Box<Self>> {
+        if distinct {
+            Some(Box::default())
+        } else {
+            None
+        }
+    }
+}
+
 pub(super) enum AggAccum {
     CountStar(i64),
     Count(i64),
     CountDistinctNode(HashSet<NodeId>),
     CountDistinctRel(HashSet<RelId>),
-    CountDistinctVal(DistinctAcc),
+    CountDistinctVal(Box<DistinctAcc>),
     Sum {
         acc: SumAcc,
-        distinct: Option<DistinctAcc>,
+        distinct: Option<Box<DistinctAcc>>,
     },
     Avg {
         acc: SumAcc,
-        distinct: Option<DistinctAcc>,
+        distinct: Option<Box<DistinctAcc>>,
     },
     Extreme {
         kind: Extreme,
@@ -282,7 +332,7 @@ pub(super) enum AggAccum {
     },
     Collect {
         vals: Vec<Value>,
-        distinct: Option<DistinctAcc>,
+        distinct: Option<Box<DistinctAcc>>,
     },
 }
 
@@ -316,27 +366,17 @@ impl AggAccum {
                 distinct: false, ..
             } => Self::Count(0),
             AggSpec::CountNodeProp { distinct: true, .. }
-            | AggSpec::CountExpr { distinct: true, .. } => {
-                Self::CountDistinctVal(DistinctAcc::default())
-            }
+            | AggSpec::CountExpr { distinct: true, .. } => Self::CountDistinctVal(Box::default()),
             AggSpec::CountExpr {
                 distinct: false, ..
             } => Self::Count(0),
             AggSpec::SumNodeProp { distinct, .. } => Self::Sum {
-                acc: SumAcc::new(),
-                distinct: if *distinct {
-                    Some(DistinctAcc::default())
-                } else {
-                    None
-                },
+                acc: SumAcc::new(Aggregate::Sum),
+                distinct: DistinctAcc::maybe(*distinct),
             },
             AggSpec::AvgNodeProp { distinct, .. } => Self::Avg {
-                acc: SumAcc::new(),
-                distinct: if *distinct {
-                    Some(DistinctAcc::default())
-                } else {
-                    None
-                },
+                acc: SumAcc::new(Aggregate::Avg),
+                distinct: DistinctAcc::maybe(*distinct),
             },
             AggSpec::MinNodeProp { .. } => Self::Extreme {
                 kind: Extreme::Min,
@@ -349,11 +389,7 @@ impl AggAccum {
             AggSpec::CollectNode { distinct, .. } | AggSpec::CollectNodeProp { distinct, .. } => {
                 Self::Collect {
                     vals: Vec::new(),
-                    distinct: if *distinct {
-                        Some(DistinctAcc::default())
-                    } else {
-                        None
-                    },
+                    distinct: DistinctAcc::maybe(*distinct),
                 }
             }
         }
@@ -461,13 +497,49 @@ impl AggAccum {
             Self::CountDistinctNode(set) => Ok(Value::Int(set.len() as i64)),
             Self::CountDistinctRel(set) => Ok(Value::Int(set.len() as i64)),
             Self::CountDistinctVal(acc) => Ok(Value::Int(acc.set.len() as i64)),
-            Self::Sum { acc, .. } => Ok(acc.finish_sum()),
+            Self::Sum { acc, .. } => acc.finish_sum(),
             Self::Avg { acc, .. } => acc.finish_avg(),
             Self::Extreme { best, .. } => Ok(best.unwrap_or(Value::Null)),
             Self::Collect { vals, .. } => Value::checked_list(vals),
         }
     }
 
+    /// Charge any owned value payload retained inside a parallel-mergeable
+    /// accumulator when moving a newly-landed group from a worker's partial
+    /// sink into the coordinator sink.
+    pub(super) fn charge_moved_payload(
+        &self,
+        retained: &mut RetainedTotal,
+        graph: &ExecGraph<'_>,
+    ) -> Result<()> {
+        if let Self::Extreme { best: Some(v), .. } = self {
+            retained.add_owned(graph, v)?;
+        }
+        let boxed = match self {
+            Self::CountDistinctVal(_)
+            | Self::Sum {
+                distinct: Some(_), ..
+            }
+            | Self::Avg {
+                distinct: Some(_), ..
+            }
+            | Self::Collect {
+                distinct: Some(_), ..
+            } => std::mem::size_of::<DistinctAcc>() as u64,
+            _ => 0,
+        };
+        if boxed > 0 {
+            retained.add_bytes(graph, boxed)?;
+        }
+        Ok(())
+    }
+
+    /// Merge a partial accumulator into `self`.
+    ///
+    /// Note: `Collect` (non-distinct) is handled here solely for serial
+    /// `SingleNode` post-merge (`finish_single_node`); parallel execution
+    /// excludes `CollectNode` / `CollectNodeProp` via
+    /// [`AggSpec::is_parallel_mergeable`] to preserve deterministic ordering.
     pub(super) fn merge_from(
         &mut self,
         other: Self,
@@ -475,16 +547,33 @@ impl AggAccum {
         graph: &ExecGraph<'_>,
     ) -> Result<()> {
         match (self, other) {
-            (Self::CountStar(a), Self::CountStar(b)) => {
-                *a += b;
+            (Self::CountStar(a), Self::CountStar(b)) | (Self::Count(a), Self::Count(b)) => {
+                *a = a
+                    .checked_add(b)
+                    .ok_or_else(|| relate_core::Error::semantic("count overflow"))?;
             }
-            (Self::Count(a), Self::Count(b)) => {
-                *a += b;
-            }
-            (Self::Sum { acc: a, .. }, Self::Sum { acc: b, .. }) => {
+            (
+                Self::Sum {
+                    acc: a,
+                    distinct: None,
+                },
+                Self::Sum {
+                    acc: b,
+                    distinct: None,
+                },
+            ) => {
                 a.merge(b, "sum")?;
             }
-            (Self::Avg { acc: a, .. }, Self::Avg { acc: b, .. }) => {
+            (
+                Self::Avg {
+                    acc: a,
+                    distinct: None,
+                },
+                Self::Avg {
+                    acc: b,
+                    distinct: None,
+                },
+            ) => {
                 a.merge(b, "avg")?;
             }
             (

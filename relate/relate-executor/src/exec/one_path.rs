@@ -37,7 +37,7 @@ use super::walk_plans::WalkPlans;
 /// carries the shortest-path route's [`RouteCaches`]: a graph read, so its
 /// life is the one `match_clause` call that built it (one input batch) and
 /// never spans a write; only the GPM arm reads it.
-pub(crate) enum PathFilters {
+pub(crate) enum PathFilters<'a> {
     /// One filter per `path.rels` entry, in order, and the pattern's
     /// walk-setup memo (REL8-841): the per-row-invariant products of
     /// `match_resolved_path`'s setup, built on the first driving row.
@@ -47,15 +47,15 @@ pub(crate) enum PathFilters {
     },
     /// The GPM engine's element-order table and the route's caches.
     Gpm {
-        table: GpmFilters,
+        table: GpmFilters<'a>,
         caches: RouteCaches,
     },
 }
 
-impl PathFilters {
+impl<'a> PathFilters<'a> {
     pub(crate) fn resolve(
         graph: &ExecGraph<'_>,
-        path: &PathPattern,
+        path: &'a PathPattern,
         match_mode: MatchMode,
     ) -> Self {
         if match_mode == MatchMode::RepeatableElements || path.needs_gpm() {
@@ -81,7 +81,7 @@ impl PathFilters {
 /// table list that is not the pattern list's.
 pub(crate) struct ResolvedPatterns<'a> {
     paths: &'a [PathPattern],
-    tiers: Vec<PathFilters>,
+    tiers: Vec<PathFilters<'a>>,
 }
 
 impl<'a> ResolvedPatterns<'a> {
@@ -102,8 +102,17 @@ impl<'a> ResolvedPatterns<'a> {
         self.paths
     }
 
+    /// Whether the shortest-path route took any evaluation of any of the
+    /// clause's patterns.
+    pub(crate) fn route_served(&self) -> bool {
+        self.tiers.iter().any(|tier| match tier {
+            PathFilters::Gpm { caches, .. } => caches.served(),
+            PathFilters::Classic { .. } => false,
+        })
+    }
+
     /// Each pattern with its tier state, in clause order.
-    pub(crate) fn iter(&self) -> impl Iterator<Item = (&'a PathPattern, &PathFilters)> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&'a PathPattern, &PathFilters<'a>)> {
         self.paths.iter().zip(&self.tiers)
     }
 }
@@ -112,7 +121,7 @@ impl<'a> ResolvedPatterns<'a> {
 pub(crate) fn match_one_path(
     ctx: ExecCtx<'_>,
     path: &PathPattern,
-    filters: &PathFilters,
+    filters: &PathFilters<'_>,
     row: Row,
     used: UsedSet,
     match_mode: MatchMode,

@@ -48,6 +48,7 @@ resolution. No release download or custom extraction occurs at runtime.
 | Database `Dispose()`, `DisposeAsync()` | Idempotently close all owned connections, then the native database. |
 | `RelateConnection.Database`, `Namespace`, `CurrentTransaction`, `IsDisposed` | Owning database, session default, current transaction or null, and disposed state. |
 | `Query(cypher, parameters = null)`, `QueryAsync(cypher, parameters = null, cancellationToken)` | One Cypher statement; return a fully materialized `QueryResult`. |
+| `Classify(cypher, parameters = null)`, `ClassifyAsync(cypher, parameters = null, cancellationToken)` | Plan one Cypher statement **without executing it** (ADR-0773): the `EXPLAIN` run's `QueryResult` — `QueryType`, `PlanJson` and `Notifications` populated, no records. The statement is classified as sent, so a syntax error throws the same `RelateException` text `Query` reports for it; parameters bind as `Query`'s, so the plan is the run's. A caller-typed `PROFILE` classifies as the statement it wraps and never runs. |
 | `ChangeNamespace(namespace)` | Change the session default between transactions; unknown namespaces fail. |
 | `SetStatementTimeout(timeout)` | Bound each following statement on the connection (ADR-0692); a statement past it is cancelled and throws `RelateException` with code `Neo.ClientError.Transaction.TransactionTimedOutClientConfiguration`. `TimeSpan.Zero` clears the bound (the default: none); a negative value throws `ArgumentOutOfRangeException`. |
 | `BeginTransaction()`, `BeginTransactionAsync(token)` | Start one explicit transaction; a second active transaction fails. |
@@ -91,7 +92,7 @@ requires preserved properties; trimmed/NativeAOT applications are not validated.
 | `DateOnly`, `TimeOnly` | DATE, LOCAL TIME |
 | UTC `DateTime`, `DateTimeOffset` | DATETIME with offset |
 | Local/unspecified `DateTime` | LOCAL DATETIME |
-| `CypherZonedDateTime`, `CypherOffsetTime` | DATETIME with IANA zone, TIME with offset |
+| `CypherZonedDateTime`, `CypherOffsetTime` | DATETIME with a named zone id (IANA region or `UTC`), TIME with offset |
 | `TimeSpan`, `CypherDuration` | DURATION; TimeSpan uses seconds and nanoseconds |
 | `CypherPoint`, `CypherVector` | POINT, typed VECTOR |
 | `System.Guid` | UUID — result values hydrate as `Guid` (ADR-0747); a `Guid` parameter keeps its pre-existing binding as the hyphenated STRING |

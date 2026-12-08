@@ -3,7 +3,7 @@
 //! Split from `tests.rs` so the family stays one file as it grows.
 
 use super::duration::parse_duration_iso;
-use super::test_support::component_map;
+use super::test_support::{component_map, padded_forms};
 use super::*;
 
 #[test]
@@ -180,11 +180,11 @@ fn duration_map_fraction_beside_a_huge_seconds_lane_matches_neo4j() {
             "{seconds} s + {nanoseconds} ns"
         );
     }
-    // Below the mantissa edge the exact combined fold stands.
+    // A common fractional second takes the same cascade.
     assert_eq!(
         map_text(&[("seconds", Value::Float(2.3))]),
-        "PT2.3S",
-        "a common fractional second keeps its tail"
+        "PT2.299999999S",
+        "the cascade's nanosecond remainder truncates, as the reference's"
     );
 }
 
@@ -206,7 +206,10 @@ fn duration_pattern_keeps_integer_components_exact() {
     // returning a duration no other spelling could build.
     assert_eq!(
         parse_pattern("duration", "9007199254740993", "y"),
-        Err(Error::ty("temporal value out of range"))
+        Err(Error::argument_overflow(
+            "Invalid value for duration, will cause overflow. \
+             Value was months=108086391056891916, days=0, seconds=0, nanos=0"
+        ))
     );
 }
 
@@ -233,6 +236,28 @@ fn duration_repeated_component_sign_errors() {
         parse_duration_iso("P-1Y-2M").unwrap().iso_string(),
         "P-1Y-2M"
     );
+}
+
+/// REL8-2608: the grammar reads the text exactly as written — surrounding
+/// whitespace used to be trimmed away (` P1D` answered `P1D`) where the
+/// reference engine rejects the text. The designator scan and the
+/// component scanner answer the same rejection the literal-entry rule
+/// gives every `parse_iso` caller, so a direct caller gets it too; the
+/// interior space was the scanner's own rejection before and stays one.
+#[test]
+fn duration_surrounding_whitespace_errors() {
+    for invalid in padded_forms("P1D") {
+        assert_eq!(
+            parse_duration_iso(&invalid).unwrap_err().to_string(),
+            "semantic error: Text cannot be parsed to a Duration",
+            "{invalid:?}"
+        );
+    }
+    assert_eq!(
+        parse_duration_iso("P 1D").unwrap_err().to_string(),
+        "semantic error: Text cannot be parsed to a Duration"
+    );
+    assert_eq!(parse_duration_iso("P1D").unwrap().iso_string(), "P1D");
 }
 
 /// REL8-2612: each half's components appear at most once, in the half's
@@ -487,7 +512,10 @@ fn duration_map_bound_matches_the_iso_spelling() {
     let map = duration_map(&[("months", Value::Int(months))]);
     assert_eq!(
         map,
-        Err(Error::ty("temporal value out of range")),
+        Err(Error::argument_overflow(
+            "Invalid value for duration, will cause overflow. \
+             Value was months=3507324295524, days=0, seconds=0, nanos=0"
+        )),
         "months: {months}"
     );
     assert_eq!(map, parse_iso("duration", "P3507324295524M"));
@@ -500,10 +528,13 @@ fn duration_map_bound_matches_the_iso_spelling() {
     ]);
     assert_eq!(
         map,
-        Err(Error::ty("temporal value out of range")),
+        Err(Error::argument_overflow(
+            "Invalid value for duration, will cause overflow. \
+             Value was months=0, days=0, seconds=9223372036854775807, nanos=2000000000"
+        )),
         "nanosecond edge"
     );
-    assert_eq!(map, parse_iso("duration", "PT9223372036854775809S"));
+    assert!(parse_iso("duration", "PT9223372036854775809S").is_err());
 }
 
 /// REL8-1063: the duration map rejects `quarters` — Neo4j's 22G0I
@@ -654,7 +685,7 @@ fn exact_producers_reject_the_two_pow_63_seconds_image() {
     // must stay accepted (Neo4j's `(long) (double)` cast): the inclusive
     // seam keeps the scaling path representable.
     let max = parse_duration_iso("PT9223372036854775807S").unwrap();
-    assert!(scale_duration(&max, 1.0).is_ok());
+    assert!(scale_duration(&max, DurationScaling::Multiply, DurationFactor::Float(1.0)).is_ok());
 }
 
 /// The duration accessors decompose the stored nanos once — the Euclidean

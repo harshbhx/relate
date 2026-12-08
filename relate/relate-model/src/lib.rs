@@ -10,6 +10,7 @@ mod offset;
 pub mod point;
 pub mod schema;
 pub mod serde_value;
+mod span;
 pub mod uuid;
 pub mod value;
 mod vector;
@@ -19,7 +20,10 @@ pub use indexmap::IndexMap;
 pub use schema::{
     Constraint, ConstraintClassification, ConstraintType, EnforcedLabelSite, EntityKind,
 };
+pub use span::Span;
 pub use value::{CoordError, CypherValue, GeometryValue, VectorCoordKind};
 pub use vector::coordinates::{dimension_range_text, VectorCoordToken, VECTOR_DIMENSION_RANGE};
 pub use vector::coords::{Coord, PackError, VectorCoords, DEFAULT_STORED_VECTOR_KIND};
 pub use vector::durable::{decode_durable, decode_durable_bytes, DurableError};
+pub use vector::family::VectorFamily;
+pub use vector::float16::{bf16_bits_to_f32, f16_bits_to_f32};

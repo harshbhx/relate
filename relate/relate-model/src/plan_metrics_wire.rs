@@ -20,6 +20,9 @@ pub enum KernelRungWire {
     Chain { hops: i64 },
     /// The frontier-NFA rung over the BFS.
     FrontierNfa,
+    /// The shortest-path route (ADR-0186, ADR-0776): the clause's `SHORTEST`
+    /// patterns ran as layered breadth-first searches, not as per-row walks.
+    ShortestRoute,
     /// The per-row walker — every gate's decline.
     Walker,
 }
@@ -30,12 +33,19 @@ impl KernelRungWire {
     pub const CHAIN: &'static str = "chain";
     /// The frontier-NFA rung's wire name.
     pub const FRONTIER_NFA: &'static str = "frontier-nfa";
+    /// The shortest-path route's wire name.
+    pub const SHORTEST_ROUTE: &'static str = "shortest-route";
     /// The per-row walker's wire name.
     pub const WALKER: &'static str = "walker";
     /// Every rung name, in vocabulary order — the wire table's one
     /// spelling. `plan_keys::KERNEL_RUNGS` is this list; the executor's
     /// `KernelRung::as_str` reads the same constants.
-    pub const NAMES: [&'static str; 3] = [Self::CHAIN, Self::FRONTIER_NFA, Self::WALKER];
+    pub const NAMES: [&'static str; 4] = [
+        Self::CHAIN,
+        Self::FRONTIER_NFA,
+        Self::SHORTEST_ROUTE,
+        Self::WALKER,
+    ];
 
     /// The rung's wire name (`const` so the table derives from this match
     /// instead of repeating it).
@@ -43,6 +53,7 @@ impl KernelRungWire {
         match self {
             KernelRungWire::Chain { .. } => Self::CHAIN,
             KernelRungWire::FrontierNfa => Self::FRONTIER_NFA,
+            KernelRungWire::ShortestRoute => Self::SHORTEST_ROUTE,
             KernelRungWire::Walker => Self::WALKER,
         }
     }
@@ -51,7 +62,9 @@ impl KernelRungWire {
     pub const fn hops(self) -> Option<i64> {
         match self {
             KernelRungWire::Chain { hops } => Some(hops),
-            KernelRungWire::FrontierNfa | KernelRungWire::Walker => None,
+            KernelRungWire::FrontierNfa
+            | KernelRungWire::ShortestRoute
+            | KernelRungWire::Walker => None,
         }
     }
 }
@@ -197,20 +210,21 @@ impl PlanHashJoinWire {
 }
 
 /// The vector scans a PROFILE node ran, by the path that served each: the
-/// packed matrix (ADR-0705) or the `Value` sweep it declined to.
+/// binary companion's prune and exact rerank (ADR-0424), or the exact
+/// `Value` sweep it declines to.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PlanVectorScanWire {
-    pub matrix: u64,
     pub value_scan: u64,
+    pub companion: u64,
 }
 
 impl PlanVectorScanWire {
     /// Whether a vector scan ran on the operator — the group's one
     /// presence rule (the executor twin is `VectorScanCounters::ran`): the
-    /// wire emits `VectorScanMatrix` / `VectorScanValue` together only when
-    /// one did, so a scan-free node carries neither.
+    /// wire emits `VectorScanValue` / `VectorScanCompanion` together only
+    /// when one did, so a scan-free node carries neither.
     pub(crate) fn ran(&self) -> bool {
-        self.matrix + self.value_scan > 0
+        self.value_scan + self.companion > 0
     }
 }
 

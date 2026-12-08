@@ -593,3 +593,20 @@ those numbers.
   promised never shipped). The `raw_files` sidecar record and the
   checkpoint's raw-passthrough machinery are gone; the env-gated
   public-vault corpus only opens vaults whose frontmatter parses.
+- [ADR-0806](./0806-vault-label-keys.md) extends §2's identity rule to
+  every label a file carries: a `labels:` entry that folds to a walked
+  label directory — or to a label a wikilink stub carries, which the
+  stub's checkpoint turns into a walked directory — claims that
+  label's key like a directory file does — the key property mirrors
+  the claiming file's name segment (a missing one takes it), the
+  identity is unique across every carrier, and a full-form wikilink
+  onto a claimed identity refuses instead of stubbing a second
+  carrier. The checkpoint plan enforces the same shapes over the
+  graph.
+- [ADR-0807](./0807-read-only-unbootstrapped-markdown-vault-load.md) amends §5's
+  opt-in and bootstrap-load rules for read-only and ephemeral opens: a
+  never-bootstrapped vault without engine or classic markers auto-detects from
+  `.md` or committed-ontology evidence (or explicit `--snapshot-format markdown`)
+  and loads directly into memory with zero disk mutations by deferring
+  bootstrap sidecar publication to writable opens and attaching an in-memory
+  empty read-only WAL. Bootstrapped vaults keep this ADR's path unchanged.

@@ -5,28 +5,35 @@
 //! — zero new top-level rungs in `match_folds.rs`.
 
 use std::collections::{BTreeMap, HashSet};
+use std::ops::ControlFlow;
 
 use relate_core::{NodeId, Result};
 use relate_ir::{
-    single_var_of, Clause, Direction, Expr, MatchMode, NodePattern, PathPattern, RelPattern,
+    single_var_of, Clause, Direction, Expr, LabelScanShape, MatchMode, NodePattern, PathPattern,
+    RelPattern,
 };
 use relate_names::SmallName;
 
 use crate::ctx::ExecCtx;
+use crate::eval::bytecode::{SelectionMask, BATCH_ROWS};
 use crate::exec::agg_fold::FoldedReturn;
 use crate::exec::kernels::matcher;
-use crate::exec::kernels::program::{compile_node, NodeTarget, Prog};
+use crate::exec::kernels::program::{compile_node_in_scope, labels_servable, NodeTarget, Prog};
 use crate::exec::kernels::{
-    count_fold_tail_consuming, count_return, kernels_stood_down, scan_segment,
+    count_fold_tail_consuming, count_return, kernels_stood_down, scan_stream,
 };
 use crate::exec::match_folds::FoldCtx;
+use crate::exec::morsel_pipeline::PreparedNodeFilter;
 use crate::exec::pushdown::{flatten_and_owned, match_scope, Residual};
 use crate::exec::shortcut_common::Count;
+use crate::exec::{parallel, parallel_budget};
 use crate::exec::{record_walk_start, WalkTallies};
+use crate::graph::AdjReadGuards;
 use crate::metrics::WalkStart;
 use crate::overlay::ExecGraph;
+use crate::pattern_walk::CandidateStream;
 
-use super::{filter_nodes_batched, ProvenHop};
+use super::ProvenHop;
 
 /// One raw 1-hop star arm radiating outward from the hub node.
 struct RawArm<'a> {
@@ -53,17 +60,18 @@ impl<'a> HubVar<'a> {
     }
 }
 
-/// Multiply the exact degrees of `arms` on `hub`, returning `Some(0)` on any
-/// zero-degree arm and `None` on `u128` overflow.
-fn checked_product(
-    graph: &ExecGraph<'_>,
+/// Multiply the exact degrees of `arms` on `hub` under a caller-held per-morsel
+/// [`AdjReadGuards`], returning `Some(0)` on any zero-degree arm and `None` on
+/// `u128` overflow.
+fn checked_product_with_guards(
+    guards: &AdjReadGuards<'_>,
     hub: NodeId,
     arms: &[ProvenHop],
     tallies: &WalkTallies,
 ) -> Option<u128> {
     let mut prod: u128 = 1;
     for arm in arms {
-        let deg = arm.degree(graph, hub, tallies);
+        let deg = arm.degree_with_guards(guards, hub, tallies);
         if deg == 0 {
             return Some(0);
         }
@@ -99,54 +107,119 @@ impl StarDegreePlan {
         })
     }
 
-    /// Exact number of paths for one admitted hub `h`, or `None` on `u128` overflow.
-    fn hub_path_count(
+    /// Exact number of paths for one admitted hub `h` under a caller-held
+    /// per-morsel [`AdjReadGuards`], or `None` on `u128` overflow.
+    fn hub_path_count_with_guards(
         &self,
-        graph: &ExecGraph<'_>,
+        guards: &AdjReadGuards<'_>,
         h: NodeId,
         tallies: &WalkTallies,
     ) -> Option<u128> {
-        let mut count = checked_product(graph, h, &self.req_arms, tallies)?;
+        let mut count = checked_product_with_guards(guards, h, &self.req_arms, tallies)?;
         if count == 0 {
             return Some(0);
         }
         for group in &self.opt_groups {
-            let group_prod = checked_product(graph, h, group, tallies)?;
+            let group_prod = checked_product_with_guards(guards, h, group, tallies)?;
             count = count.checked_mul(group_prod.max(1))?;
         }
         Some(count)
     }
 
-    /// Evaluate the `O(V)` degree-product fold over `hub_candidates`,
+    /// Drive `hub_target` filtering and per-morsel `AdjReadGuards` degree
+    /// folding over batches produced by `drive`, shared by the parallel worker
+    /// closure and the serial fallback.
+    fn fold_hub_batches(
+        &self,
+        ctx: ExecCtx<'_>,
+        hub_target: &NodeTarget<'_>,
+        drive: impl FnOnce(&mut dyn FnMut(&[NodeId]) -> Result<ControlFlow<()>>) -> Result<()>,
+    ) -> Result<(u128, bool)> {
+        let mut filter = PreparedNodeFilter::prepare(ctx, hub_target)?;
+        let tallies = WalkTallies::default();
+        let mut total: u128 = 0;
+        let mut overflowed = false;
+        let mut on_batch = |batch: &[NodeId]| -> Result<ControlFlow<()>> {
+            ctx.graph.cancel_tick()?;
+            let mut mask = SelectionMask::all_set(batch.len());
+            filter.filter_batch(ctx, batch, &mut mask)?;
+            if mask.count_ones(batch.len()) == 0 {
+                return Ok(ControlFlow::Continue(()));
+            }
+            let guards = ctx.graph.base().adj_read_guards();
+            for idx in mask.iter_set(batch.len()) {
+                match self
+                    .hub_path_count_with_guards(&guards, batch[idx], &tallies)
+                    .and_then(|c| total.checked_add(c))
+                {
+                    Some(t) => total = t,
+                    None => {
+                        overflowed = true;
+                        return Ok(ControlFlow::Break(()));
+                    }
+                }
+            }
+            Ok(ControlFlow::Continue(()))
+        };
+        drive(&mut on_batch)?;
+        Ok((total, overflowed))
+    }
+
+    /// Evaluate the `O(V)` degree-product fold over streaming `hub_candidates`,
     /// returning `Ok(Some(total))` when the consistency proof stayed valid
     /// and arithmetic did not overflow `u128`, or `Ok(None)` to fall back.
     pub(crate) fn run(
         &self,
         ctx: ExecCtx<'_>,
         hub_target: &NodeTarget<'_>,
-        hub_candidates: &[NodeId],
+        hub_candidates: &CandidateStream,
     ) -> Result<Option<u128>> {
         let graph = ctx.graph;
-        let _retained = graph.retain_bytes(
-            u64::try_from(std::mem::size_of_val(hub_candidates))
-                .expect("a heap byte count fits u64 on every supported target"),
-        )?;
-        let tallies = WalkTallies::default();
-        let mut total: u128 = 0;
-        let mut overflowed = false;
+        let _retained = match hub_candidates {
+            CandidateStream::Ids(ids) => Some(
+                graph.retain_bytes(
+                    u64::try_from(std::mem::size_of_val(ids.as_slice()))
+                        .expect("candidate slice bytes fit in u64"),
+                )?,
+            ),
+            _ => None,
+        };
+        const STAR_WORKER_BYTES: u64 = 4096;
+        let num_arms = self.req_arms.len() + self.opt_groups.iter().map(Vec::len).sum::<usize>();
+        let n_hubs = parallel_budget::stream_estimated_len(hub_candidates, graph);
+        let budget = parallel_budget::star_budget(n_hubs, num_arms);
+        if let Some((total, overflowed)) = parallel::run_stream_parallel(
+            ctx,
+            hub_candidates,
+            budget,
+            STAR_WORKER_BYTES,
+            (0u128, false),
+            |worker_ctx, source| {
+                let _worker_charge =
+                    relate_core::tokens::WorkspaceCharge::retain(STAR_WORKER_BYTES)?;
+                self.fold_hub_batches(worker_ctx, hub_target, |on_batch| {
+                    source.for_each_batch(worker_ctx.graph, on_batch)
+                })
+            },
+            |acc, (part, ovf)| {
+                if acc.1 || ovf {
+                    acc.1 = true;
+                } else if let Some(t) = acc.0.checked_add(part) {
+                    acc.0 = t;
+                } else {
+                    acc.1 = true;
+                }
+                Ok(())
+            },
+        )? {
+            if overflowed || !self.is_still_valid(graph) {
+                return Ok(None);
+            }
+            return Ok(Some(total));
+        }
 
-        filter_nodes_batched(ctx, hub_target, hub_candidates, |h| {
-            if overflowed {
-                return Ok(());
-            }
-            match self
-                .hub_path_count(graph, h, &tallies)
-                .and_then(|c| total.checked_add(c))
-            {
-                Some(t) => total = t,
-                None => overflowed = true,
-            }
-            Ok(())
+        let (total, overflowed) = self.fold_hub_batches(ctx, hub_target, |on_batch| {
+            hub_candidates.for_each_batch(graph, BATCH_ROWS, on_batch)
         })?;
 
         if overflowed || !self.is_still_valid(graph) {
@@ -310,7 +383,7 @@ fn validate_arms<'a>(
         }
         if arm.leaf.properties.is_some()
             || arm.leaf.where_clause.is_some()
-            || !arm.leaf.labels_serve_by_name()
+            || !labels_servable(arm.leaf)
         {
             return None;
         }
@@ -370,6 +443,39 @@ fn prove_clause_arms(exec: ExecCtx<'_>, arms: &[RawArm<'_>]) -> Option<Vec<Prove
             .sum::<u64>()
     });
     Some(proven)
+}
+
+/// Whether every node satisfying `req_hub`'s static label requirement is
+/// guaranteed to satisfy `opt_hub`'s static label requirement.
+fn hub_implies_opt_labels(req_hub: &NodePattern, opt_hub: &NodePattern) -> bool {
+    if !opt_hub.has_label_requirement() {
+        return true;
+    }
+    if opt_hub.label_expr == req_hub.label_expr && opt_hub.labels == req_hub.labels {
+        return true;
+    }
+    let split = |np: &NodePattern| -> Option<(Vec<SmallName>, Vec<SmallName>)> {
+        match np.label_scan() {
+            LabelScanShape::Conjunction => Some((np.conjunction_names()?, Vec::new())),
+            LabelScanShape::Disjunction(arms) => Some((
+                arms.base().iter().map(|&l| l.clone()).collect(),
+                arms.disjuncts().iter().map(|&l| l.clone()).collect(),
+            )),
+            LabelScanShape::All => None,
+        }
+    };
+    let (Some((req_req, req_any)), Some((opt_req, opt_any))) = (split(req_hub), split(opt_hub))
+    else {
+        return false;
+    };
+    if !opt_req.iter().all(|l| req_req.contains(l)) {
+        return false;
+    }
+    if opt_any.is_empty() {
+        return true;
+    }
+    opt_any.iter().any(|l| req_req.contains(l))
+        || (!req_any.is_empty() && req_any.iter().all(|l| opt_any.contains(l)))
 }
 
 /// Attempt to answer a star or optional-star `MATCH ... [OPTIONAL MATCH ...]
@@ -477,23 +583,15 @@ pub(crate) fn try_fold_star_degree_count(ctx: &FoldCtx<'_>) -> Result<Option<Fol
         };
         merged_hub = next;
     }
-    if !merged_hub.labels_serve_by_name() {
+    if !labels_servable(&merged_hub) {
         return Ok(None);
     }
-    let Some(req_hub_labels) = merged_hub.conjunction_names() else {
-        return Ok(None);
-    };
     for opt_hub in &opt_hubs {
         if opt_hub.properties.is_some()
             || opt_hub.where_clause.is_some()
-            || !opt_hub.labels_serve_by_name()
+            || !labels_servable(opt_hub)
+            || !hub_implies_opt_labels(&merged_hub, opt_hub)
         {
-            return Ok(None);
-        }
-        let Some(opt_labels) = opt_hub.conjunction_names() else {
-            return Ok(None);
-        };
-        if !opt_labels.iter().all(|l| req_hub_labels.contains(l)) {
             return Ok(None);
         }
     }
@@ -514,11 +612,11 @@ pub(crate) fn try_fold_star_degree_count(ctx: &FoldCtx<'_>) -> Result<Option<Fol
         }
         grouped.insert(hv.clone(), conjuncts.iter().collect());
     }
-    let Some(hub_target) = compile_node(&merged_hub, &grouped) else {
+    let Some(hub_target) = compile_node_in_scope(&merged_hub, &grouped, ctx.value_scope) else {
         return Ok(None);
     };
 
-    let exec = ExecCtx::new(ctx.graph, ctx.params);
+    let exec = ExecCtx::new(ctx.graph, ctx.params).with_value_scope(ctx.value_scope);
     let Some(req_arms) = prove_clause_arms(exec, &req_raw_arms) else {
         return Ok(None);
     };
@@ -538,7 +636,7 @@ pub(crate) fn try_fold_star_degree_count(ctx: &FoldCtx<'_>) -> Result<Option<Fol
         conjuncts: &conjuncts,
         scope: &scope,
     };
-    let hub_candidates = scan_segment(exec, &hub_target, &residual)?;
+    let hub_candidates = scan_stream(exec, &hub_target, &residual)?;
     let Some(total) = plan.run(exec, &hub_target, &hub_candidates)? else {
         return Ok(None);
     };

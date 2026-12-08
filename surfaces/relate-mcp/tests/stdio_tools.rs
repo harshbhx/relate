@@ -373,6 +373,26 @@ fn stdio_read_cypher_rejects_a_write_statement() {
     );
 }
 
+/// The issue #1196 repro: a syntax error over MCP quotes the statement as
+/// sent — the caller's own echo and caret column, never the
+/// `EXPLAIN`-wrapped text the gate used to plan. The asserted text is what
+/// `relate "MATCH (n RETURN n"` prints on stderr, modulo the tool layer's
+/// `Error: ` framing.
+#[test]
+fn stdio_read_cypher_reports_a_syntax_error_against_the_statement_as_sent() {
+    let mut session = StdioSession::spawn();
+    session.initialize();
+
+    let response = session.call_tool(2, "read_cypher", json!({"statement": "MATCH (n RETURN n"}));
+    assert_eq!(response["result"]["isError"], json!(true));
+    let text = tool_text(&response);
+    assert_eq!(
+        text,
+        "Error: syntax error: parse error: expected RightParen, got \"RETURN\" (RETURN)\n  MATCH (n RETURN n\n           ^"
+    );
+    assert!(!text.contains("EXPLAIN"), "{text}");
+}
+
 /// LABS-888: the read gate admits an OPTIONAL MATCH read end to end. The
 /// repro — `MATCH (a:Room) OPTIONAL MATCH (a)-[:NORTH]->(b) RETURN a.name,
 /// b.name` — classifies `r` (the planner's access fold reads OPTIONAL MATCH
@@ -421,6 +441,60 @@ fn stdio_read_cypher_serves_an_optional_match_read() {
         [("A", Some("B")), ("B", None), ("C", None)],
         "{envelope}"
     );
+}
+
+/// Issue #1343: the read gate keys on the planner's classification, so a
+/// `CALL { … }` subquery whose body only reads is served (ADR-0820), while a
+/// writing body and `IN TRANSACTIONS` keep the `Only MATCH queries` refusal.
+#[test]
+fn stdio_read_cypher_serves_a_read_only_call_subquery() {
+    let mut session = StdioSession::spawn();
+    session.initialize();
+    let created = session.call_tool(
+        2,
+        "write_cypher",
+        json!({"statement": "CREATE (:A {id: 1})-[:R]->(:B {id: 2})"}),
+    );
+    assert_eq!(created["result"]["isError"], json!(false));
+
+    for (id, statement) in [
+        (
+            3,
+            "MATCH (a:A) CALL (a) { MATCH (a)-[:R]->(b:B) RETURN b.id AS y } RETURN y",
+        ),
+        (
+            4,
+            "MATCH (a:A) CALL { MATCH (b:B) RETURN b.id AS y } RETURN y",
+        ),
+        (
+            5,
+            "MATCH (a:A) OPTIONAL CALL (a) { MATCH (a)-[:R]->(b:B) RETURN b.id AS y } RETURN y",
+        ),
+    ] {
+        let read = session.call_tool(id, "read_cypher", json!({ "statement": statement }));
+        assert_eq!(read["result"]["isError"], json!(false), "{statement}");
+        let envelope: Value = serde_json::from_str(tool_text(&read)).unwrap();
+        assert_eq!(envelope["rows"], json!([{"y": 2}]), "{statement}");
+    }
+
+    for (id, statement) in [
+        (
+            6,
+            "MATCH (a:A) CALL (a) { CREATE (:C) RETURN 1 AS y } RETURN y",
+        ),
+        (
+            7,
+            "CALL { MATCH (b:B) RETURN b.id AS y } IN TRANSACTIONS RETURN y",
+        ),
+    ] {
+        let read = session.call_tool(id, "read_cypher", json!({ "statement": statement }));
+        assert_eq!(read["result"]["isError"], json!(true), "{statement}");
+        assert_eq!(
+            tool_text(&read),
+            "Only MATCH queries are allowed for read-query",
+            "{statement}"
+        );
+    }
 }
 
 #[test]

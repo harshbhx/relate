@@ -12,22 +12,39 @@ use crate::vector::float16::{bf16_to_f64, f16_to_f64, f32_to_bf16_bits, f32_to_f
 use std::sync::Arc;
 
 /// The coordinate kind a vector is stored under when its producer declares
-/// none (ADR-0736 §1). It is FLOAT32 until the benchmark gate of that ADR
-/// passes (recall@10 of at least 0.99 against exact f32 on real embeddings at
-/// 100,000 and 1,000,000 vectors, plus the converting-kernel scan-speed
-/// check); the decision's default is FLOAT16, and flipping it is this one
-/// line. A declared kind is never replaced by it: an explicit FLOAT32 stays
-/// FLOAT32. Every producer in the tree today (`vector()`, the importer's
-/// `vector<kind,dim>` header, a driver's typed vector, an Arrow vector
-/// marker) names its kind, so nothing consumes the default until a producer
-/// that can omit one exists.
+/// none (ADR-0736 §1; the flip recorded in ADR-0772). It is FLOAT16: an
+/// undeclared vector costs two bytes per coordinate
+/// resident and durable, one half-width family in the codec, and a coordinate
+/// the FLOAT16 kind holds round-trips exactly. A declared kind is never
+/// replaced by it: an explicit FLOAT32 (or FLOAT64, or an `Int` family) stays
+/// that kind and reads back the values written. A coordinate outside the
+/// FLOAT16 range, or non-finite, is the existing typed inexact-coordinate
+/// error — never a saturation or a silent widening (ADR-0736 §3).
+///
+/// An in-range coordinate FLOAT16 cannot hold exactly is narrowed, not
+/// refused: the producer-facing [`VectorCoordKind::coerce`] rounds it to
+/// the nearest binary16 (round to nearest, ties to even), so `0.1` stores
+/// `0.0999755859375` and reads back that rounded value — the one way an
+/// undeclared vector's coordinates can change on round trip. The packing
+/// rule stays exact — [`VectorCoords::from_coords`] refuses the unrounded
+/// value — so a producer narrows through `coerce` first and packs the
+/// result.
+///
+/// Two in-tree producers read it: the importer's `vector{dimensions:N}`
+/// header when `coordinateType` is omitted, and the Arrow reader's legacy
+/// unkinded `vector-v1` marker over a float child (an integer child keeps
+/// its integer kind, which is legal under every kind and exact). The rest
+/// still declare or are not vectors: `vector()` requires its third argument,
+/// a driver's typed vector carries its kind, and a list column with no
+/// vector header is a list. Flipping the stored default back is this one
+/// line.
 ///
 /// ```
 /// use relate_model::{VectorCoordKind, DEFAULT_STORED_VECTOR_KIND};
 ///
-/// assert_eq!(DEFAULT_STORED_VECTOR_KIND, VectorCoordKind::Float32);
+/// assert_eq!(DEFAULT_STORED_VECTOR_KIND, VectorCoordKind::Float16);
 /// ```
-pub const DEFAULT_STORED_VECTOR_KIND: VectorCoordKind = VectorCoordKind::Float32;
+pub const DEFAULT_STORED_VECTOR_KIND: VectorCoordKind = VectorCoordKind::Float16;
 
 /// A vector's coordinates, packed per coordinate family (ADR-0706):
 ///
@@ -275,7 +292,7 @@ impl VectorCoords {
 
     /// Whether this buffer is a half-width (2-byte) family — the one
     /// predicate a consumer that would otherwise copy rows to four bytes
-    /// (the ADR-0705 packed matrix) asks before cancelling the saving.
+    /// asks before cancelling the saving.
     pub fn is_half_width(&self) -> bool {
         matches!(self, VectorCoords::F16(_) | VectorCoords::Bf16(_))
     }
@@ -293,10 +310,10 @@ impl VectorCoords {
         self.len() == 0
     }
 
-    /// The packed buffer when the family is `f32` (FLOAT32), else `None`: the
-    /// one slice a scan kernel can run over without widening per coordinate.
-    /// The two-byte families (ADR-0736) and the `f64` and integer families
-    /// widen each coordinate through the reader.
+    /// The packed buffer when the family is `f32` (FLOAT32), else `None`.
+    /// A consumer that must score every family widens the other families
+    /// itself; the packed scan kernel's widening per family lives in
+    /// `similarity_coords` in `relate-executor`.
     pub fn as_f32(&self) -> Option<&[f32]> {
         match self {
             VectorCoords::F32(xs) => Some(xs),
@@ -309,7 +326,7 @@ impl VectorCoords {
 
     /// The family of this buffer — the one mapping from the buffer's
     /// variant to the crate's family type.
-    pub(crate) fn family(&self) -> VectorFamily {
+    pub fn family(&self) -> VectorFamily {
         match self {
             VectorCoords::F32(_) => VectorFamily::F32,
             VectorCoords::F64(_) => VectorFamily::F64,
@@ -426,6 +443,53 @@ impl VectorCoords {
         (0..len).map(move |i| self.coord_at(i))
     }
 
+    /// Map every coordinate in order to a `Vec<R>`, dispatching **once** on
+    /// the family and then running a tight typed loop — the collecting form of
+    /// the coordinate walk the open path's hot property-index key
+    /// (`group_key::norm`) uses instead of [`VectorCoords::iter`], whose
+    /// per-coordinate [`VectorCoords::coord_at`] dispatch stopped hoisting out
+    /// of the loop once the half-width variants landed (ADR-0736), roughly
+    /// doubling a 100k-vector open's coordinate-walk cost. One allocation,
+    /// `O(len)`, exactly one [`Coord`] per coordinate.
+    ///
+    /// ```
+    /// use relate_model::VectorCoords;
+    ///
+    /// let coords = VectorCoords::from_f32(vec![1.0, -2.0]);
+    /// let texts: Vec<String> = coords.map_coords(|c| c.text());
+    /// assert_eq!(texts, ["1.0", "-2.0"]);
+    /// ```
+    pub fn map_coords<R>(&self, mut f: impl FnMut(Coord) -> R) -> Vec<R> {
+        let mut out = Vec::with_capacity(self.len());
+        self.try_for_each_coord(|c| {
+            out.push(f(c));
+            Ok::<(), std::convert::Infallible>(())
+        })
+        .expect("the closure is infallible");
+        out
+    }
+
+    /// Visit every coordinate in order with **early exit**, dispatching once on
+    /// the family then running a tight typed loop (each arm is
+    /// [`Iterator::try_for_each`] over the native slice). The one family
+    /// dispatch is what [`VectorCoords::iter`] cannot express — its
+    /// per-coordinate [`VectorCoords::coord_at`] visit stopped hoisting once the
+    /// half-width variants (ADR-0736) landed. [`VectorCoords::map_coords`]
+    /// delegates here; [`VectorCoords::invariant_violation`] stops at the first
+    /// violated coordinate.
+    pub(crate) fn try_for_each_coord<E>(
+        &self,
+        mut f: impl FnMut(Coord) -> Result<(), E>,
+    ) -> Result<(), E> {
+        match self {
+            VectorCoords::F32(xs) => xs.iter().try_for_each(|&x| f(Coord::F(f64::from(x)))),
+            VectorCoords::F64(xs) => xs.iter().try_for_each(|&x| f(Coord::F(x))),
+            VectorCoords::Int(xs) => xs.iter().try_for_each(|&x| f(Coord::I(x))),
+            VectorCoords::F16(xs) => xs.iter().try_for_each(|&b| f(Coord::F(f16_to_f64(b)))),
+            VectorCoords::Bf16(xs) => xs.iter().try_for_each(|&b| f(Coord::F(bf16_to_f64(b)))),
+        }
+    }
+
     /// Decoded or coerced coordinates packed per family — the ONE
     /// family-selection policy (ADR-0706): every bridge that holds
     /// already-converted coordinates (the serde decoder, the core JSON
@@ -482,6 +546,81 @@ impl VectorCoords {
             // a crafted document.
             (false, false) => Err(PackError::MixedFamilies),
         }
+    }
+
+    /// A producer's `f64` coordinates coerced to `kind` and packed — the
+    /// `Float`-only spelling of [`VectorCoords::coerce_coords`], the one loop
+    /// (ADR-0706, ADR-0736). Each coordinate goes through
+    /// [`VectorCoordKind::coerce`] (rounding a float kind, checking an
+    /// integer kind's width) and the first failure carries its index and
+    /// reason, so the calling boundary keeps only its own sentence.
+    ///
+    /// ```
+    /// use relate_model::{VectorCoordKind, VectorCoords};
+    ///
+    /// let v = VectorCoords::coerce_f64s(VectorCoordKind::Float16, [0.5, 0.1]).unwrap();
+    /// assert_eq!(v.to_f64_vec(), vec![0.5, 0.0999755859375]);
+    /// assert!(VectorCoords::coerce_f64s(VectorCoordKind::Float16, [70_000.0]).is_err());
+    /// ```
+    pub fn coerce_f64s(
+        kind: crate::value::VectorCoordKind,
+        coords: impl IntoIterator<Item = f64>,
+    ) -> Result<VectorCoords, (usize, crate::CoordError)> {
+        Self::coerce_coords(kind, coords.into_iter().map(Coord::F))
+    }
+
+    /// [`VectorCoords::coerce_f64s`]'s sibling for a producer that parses
+    /// both coordinate shapes (`Int` or `Float` tokens). An integer stays an
+    /// `Int` coordinate under an integer kind (its width checked); under a
+    /// float kind it widens only when the `f64` denotes it exactly
+    /// ([`crate::canonical_key::eq_i64_f64`], the engine's canonical Int/Float
+    /// rule), so an `i64` past 2^53 is the typed error instead of a silently
+    /// shifted value. A float token runs [`VectorCoordKind::coerce`]. The
+    /// first failure carries its index and reason, and the packing policy is
+    /// the same one every bridge reads.
+    ///
+    /// ```
+    /// use relate_model::{Coord, VectorCoordKind, VectorCoords};
+    ///
+    /// let v = VectorCoords::coerce_coords(
+    ///     VectorCoordKind::Float64,
+    ///     [Coord::I(9_007_199_254_740_992), Coord::F(0.5)].into_iter(),
+    /// )
+    /// .unwrap();
+    /// assert_eq!(v.to_f64_vec(), vec![9_007_199_254_740_992.0, 0.5]);
+    /// assert!(VectorCoords::coerce_coords(
+    ///     VectorCoordKind::Float64,
+    ///     [Coord::I(9_007_199_254_740_993)].into_iter(),
+    /// )
+    /// .is_err());
+    /// ```
+    pub fn coerce_coords(
+        kind: crate::value::VectorCoordKind,
+        coords: impl IntoIterator<Item = Coord>,
+    ) -> Result<VectorCoords, (usize, crate::CoordError)> {
+        let mut tokens = Vec::new();
+        for (at, coord) in coords.into_iter().enumerate() {
+            let token = match coord {
+                Coord::I(n) if kind.is_integer() => {
+                    if kind.holds_int(n) {
+                        Coord::I(n)
+                    } else {
+                        return Err((at, crate::CoordError::Overflow));
+                    }
+                }
+                Coord::I(n) => {
+                    let wide = n as f64;
+                    if !crate::canonical_key::eq_i64_f64(n, wide) {
+                        return Err((at, crate::CoordError::Inexact));
+                    }
+                    kind.coerce(wide).map_err(|reason| (at, reason))?
+                }
+                Coord::F(f) => kind.coerce(f).map_err(|reason| (at, reason))?,
+            };
+            tokens.push(token);
+        }
+        Ok(Self::from_coords(kind, tokens.into_iter())
+            .expect("VectorCoordKind::coerce yields coordinates the kind holds"))
     }
 
     /// The empty vector of `family` — the one empty-buffer table.
@@ -573,10 +712,10 @@ impl VectorCoords {
                 coord.canonical_name()
             ));
         }
-        for c in self.iter() {
-            coord_conforms(coord, c)?;
-        }
-        Ok(())
+        // `coord_conforms` is the one per-coordinate rule; `try_for_each_coord`
+        // gives the one-family-dispatch typed walk and stops at the first
+        // violation (the error path is an engine bug, never a data condition).
+        self.try_for_each_coord(|c| coord_conforms(coord, c))
     }
 }
 
@@ -621,6 +760,24 @@ mod tests {
             VectorCoords::from_int(vec![1]),
             VectorCoords::from_f64(vec![1.0])
         );
+    }
+
+    /// ADR-0772: under the no-declaration kind, an in-range value FLOAT16
+    /// cannot hold exactly is narrowed at the producer boundary and stored
+    /// rounded, so it reads back changed. The packing rule itself stays
+    /// exact, and the out-of-range / non-finite cases stay typed errors.
+    #[test]
+    fn the_default_stored_kind_rounds_in_range_inexact_values_before_packing() {
+        let kind = DEFAULT_STORED_VECTOR_KIND;
+        let narrowed = kind.coerce(0.1).expect("0.1 is in FLOAT16 range");
+        assert_eq!(narrowed, Coord::F(0.0999755859375));
+        let packed = VectorCoords::from_coords(kind, [narrowed].into_iter())
+            .expect("the narrowed coordinate conforms");
+        assert_eq!(packed.coord_f64(0), 0.0999755859375);
+        // Only the producer boundary rounds: packing the raw value refuses it.
+        assert!(VectorCoords::from_coords(kind, [Coord::F(0.1)].into_iter()).is_none());
+        assert!(kind.coerce(65520.0).is_err());
+        assert!(kind.coerce(f64::NAN).is_err());
     }
 
     #[test]
@@ -713,5 +870,97 @@ mod tests {
     #[should_panic(expected = "family does not match kind")]
     fn vector_constructor_rejects_a_family_kind_mismatch() {
         CypherValue::vector(VectorCoordKind::Int64, VectorCoords::from_f64(vec![1.0]));
+    }
+
+    /// Each family arm accepts a conforming buffer and rejects a non-finite or
+    /// out-of-range coordinate, asserting that arm's own failure class.
+    #[test]
+    fn invariant_violation_walks_every_family_arm() {
+        for (kind, ok, bad, expected) in [
+            (
+                VectorCoordKind::Float32,
+                VectorCoords::from_f32(vec![0.5, -1.5]),
+                VectorCoords::from_f32(vec![0.5, f32::NAN]),
+                "non-finite FLOAT32",
+            ),
+            (
+                VectorCoordKind::Float64,
+                VectorCoords::from_f64(vec![0.5, -1.5]),
+                VectorCoords::from_f64(vec![0.5, f64::INFINITY]),
+                "non-finite FLOAT",
+            ),
+            (
+                VectorCoordKind::Float16,
+                VectorCoords::from_f16_bits(vec![0x3c00u16, 0xc100]),
+                VectorCoords::from_f16_bits(vec![0x3c00u16, 0x7c00]),
+                "non-finite FLOAT16",
+            ),
+            (
+                VectorCoordKind::BFloat16,
+                VectorCoords::from_bf16_bits(vec![0x3f80u16, 0xc020]),
+                VectorCoords::from_bf16_bits(vec![0x3f80u16, 0x7f80]),
+                "non-finite BFLOAT16",
+            ),
+            (
+                VectorCoordKind::Int8,
+                VectorCoords::from_int(vec![-3, 127]),
+                VectorCoords::from_int(vec![0, 128]),
+                "out of INTEGER8 range",
+            ),
+        ] {
+            assert!(ok.invariant_violation(kind).is_ok(), "{kind:?} ok");
+            let err = bad.invariant_violation(kind).unwrap_err();
+            assert!(err.contains(expected), "{kind:?}: {err}");
+        }
+        // The Int family stays legal under a float kind at full range.
+        assert!(VectorCoords::from_int(vec![i64::MAX])
+            .invariant_violation(VectorCoordKind::Float32)
+            .is_ok());
+    }
+
+    /// ADR-0772: the no-declaration kind is FLOAT16, so a producer that packs
+    /// under it lands in the two-byte family and its `f16` durable tag,
+    /// widening back losslessly. The values are exact binary16, so the
+    /// widening is bit-exact; the full durable round trip is the sibling
+    /// `a_half_width_vector_round_trips_through_its_own_tag`.
+    #[test]
+    fn an_undeclared_vector_stores_half_width() {
+        assert_eq!(DEFAULT_STORED_VECTOR_KIND, VectorCoordKind::Float16);
+        let coords = VectorCoords::from_coords(
+            DEFAULT_STORED_VECTOR_KIND,
+            [Coord::F(0.5), Coord::F(-1.25), Coord::F(3.0)].into_iter(),
+        )
+        .expect("half-width-exact coordinates");
+        assert_eq!(coords.family(), VectorFamily::F16);
+        assert!(coords.is_half_width());
+        assert_eq!(coords.byte_len(), 2 * 3);
+        assert_eq!(coords.to_f64_vec(), vec![0.5, -1.25, 3.0]);
+        assert_eq!(coords.to_durable().0, "f16");
+        // The declared kind is untouched: an explicit FLOAT32 stays four bytes.
+        let declared = VectorCoords::from_coords(
+            VectorCoordKind::Float32,
+            [Coord::F(0.5), Coord::F(-1.25), Coord::F(3.0)].into_iter(),
+        )
+        .expect("f32-exact coordinates");
+        assert_eq!(declared.family(), VectorFamily::F32);
+        assert_eq!(declared.byte_len(), 4 * 3);
+    }
+
+    /// ADR-0736 §3 / ADR-0772: a coordinate outside the FLOAT16 range fails
+    /// with the typed per-coordinate error, never a saturation to infinity.
+    #[test]
+    fn an_undeclared_vector_refuses_out_of_range_coordinates() {
+        let err = VectorCoords::try_from_coords(
+            DEFAULT_STORED_VECTOR_KIND,
+            [Coord::F(0.5), Coord::F(70_000.0)].into_iter(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            PackError::Coordinate {
+                index: 1,
+                reason: "coordinate 70000 loses precision in FLOAT16".to_owned()
+            }
+        );
     }
 }

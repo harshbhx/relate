@@ -81,7 +81,9 @@
 //! - A node entry whose content is all unrepresentable — no property
 //!   declarations, not even `ANY NOT NULL` ones, and no implied labels —
 //!   has no node type spec to build: the element type is dropped with a
-//!   skip report, and its constraints stay as definitions on the label.
+//!   skip report, its constraints stay as definitions on the label, and
+//!   relationship endpoints referencing it stay as plain label references
+//!   without implying a declared node type.
 //!
 //! **Descriptive** fields are never compiled; each is reported as
 //! skipped: element `aliases`, `description`, `reference`, a node's
@@ -108,33 +110,302 @@
 //! construct.
 
 mod element;
+mod relationships;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 
-use indexmap::IndexMap;
-use ontology_graph_spec::model::node::Node;
-use ontology_graph_spec::model::relationship::{Relationship, RelationshipTarget};
+use ontology_graph_spec::model::property::Property;
 use ontology_graph_spec::model::GraphModel;
 use relate_names::SmallName;
 use relate_parser::{
-    GraphTypeBody, GraphTypeConstraintSpec, GraphTypeEdgeTypeSpec, GraphTypeElementRef,
-    GraphTypeNodeTypeSpec, GraphTypePropertyType,
+    GraphTypeBody, GraphTypeConstraintSpec, GraphTypeElementRef, GraphTypeNodeTypeSpec,
 };
 
 use crate::OntologyError;
 use element::{Element, ElementDecorations, ElementKind};
+use relationships::compile_relationship_types;
+
+/// The property's resolved name — the display `name` when the entry
+/// carries one, the id otherwise. The one resolution rule, consulted
+/// by the element compiler's declaration and constraint paths and the
+/// skip reports' property witness alike (the library's generated
+/// constraint names are built from it, so they all agree).
+fn resolved_name<'a>(id: &'a str, property: &'a Property) -> &'a str {
+    property.name.as_deref().unwrap_or(id)
+}
+
+/// One skipped property, as a property-level skip carries it: the
+/// property's **id** — the wire `property` cell, what joins the report
+/// back onto the document's ids — and its resolved database **name** —
+/// the message's spelling (ADR-0826's id/name split). Built once from
+/// the document's entry, so the two cannot swap at a call site.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SkippedProperty {
+    /// The property's id in the element's map.
+    pub id: String,
+    /// The property's resolved database name — the display `name` when
+    /// the entry carries one, the id otherwise.
+    pub name: String,
+}
+
+impl SkippedProperty {
+    /// One skipped property from the document's entry, resolving its
+    /// name through the one rule ([`resolved_name`]).
+    pub fn of(id: &str, property: &Property) -> Self {
+        Self {
+            id: id.to_string(),
+            name: resolved_name(id, property).to_string(),
+        }
+    }
+}
+
+/// One skip report: a construct the conversion left out, answered as
+/// one entry of `db.ontology.apply`'s `skipped` column (ADR-0826). The
+/// report carries its source as typed data — the facet, private, with
+/// the property witness folded into the property-level variants so a
+/// propertyless property report is unrepresentable — and the answer's
+/// cells ([`Self::kind`], [`Self::message`], [`Self::property`])
+/// render from it.
+#[derive(Debug, Clone)]
+pub struct SkipReport {
+    /// The owning element's id — the document map key, or the
+    /// relationship type for a multi-pair type report.
+    pub element: String,
+    /// The skip's source, as typed data.
+    facet: SkipFacet,
+}
+
+/// The skip kind vocabulary (ADR-0826): the one closed classification,
+/// spelled exactly as the reference contract's four tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SkipKind {
+    /// A property type the graph-type body cannot express
+    /// (`ANY`, `LIST<ANY>`, a dimensionless `VECTOR<…>`).
+    NotRepresentableType,
+    /// A descriptive member with no graph-type equivalent.
+    NoEquivalent,
+    /// An element whose content is all unrepresentable.
+    EmptyElement,
+    /// A relationship type declared across several distinct endpoint
+    /// pairs (ADR-0668).
+    AmbiguousRelationshipType,
+}
+
+impl SkipKind {
+    /// The token the apply row's `kind` cell answers.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NotRepresentableType => "NOT_REPRESENTABLE_TYPE",
+            Self::NoEquivalent => "NO_EQUIVALENT",
+            Self::EmptyElement => "EMPTY_ELEMENT",
+            Self::AmbiguousRelationshipType => "AMBIGUOUS_RELATIONSHIP_TYPE",
+        }
+    }
+}
+
+/// What was skipped, as typed data — the report's one source of truth;
+/// [`SkipReport::kind`], [`SkipReport::message`] and
+/// [`SkipReport::property`] render from it. Not part of the crate's
+/// public contract: the apply row's four wire cells are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SkipFacet {
+    /// A decoration on the element itself — `aliases`, `optional
+    /// labels`, `description` or `reference`.
+    Decoration { member: &'static str },
+    /// A decoration on one property — `pattern`, `one_of`,
+    /// `description`, `reference` or `alias` (singular, the
+    /// property-level spelling).
+    PropertyDecoration {
+        property: SkippedProperty,
+        member: &'static str,
+    },
+    /// A property type the body cannot express — `ANY`, `LIST<ANY>`,
+    /// a dimensionless `VECTOR<…>`: the words name the form.
+    Unrepresentable {
+        property: SkippedProperty,
+        what: Cow<'static, str>,
+    },
+    /// An element whose content is all unrepresentable.
+    EmptyElement,
+    /// A relationship type declared across several distinct endpoint
+    /// pairs (ADR-0668).
+    AmbiguousType,
+    /// One endpoint's cardinality — `count`/`min_count`/`max_count`.
+    Cardinality { end: &'static str },
+}
+
+impl SkipReport {
+    /// An element-level decoration report (see [`SkipFacet::Decoration`]).
+    pub fn decoration(element: &str, member: &'static str) -> Self {
+        Self {
+            element: element.to_string(),
+            facet: SkipFacet::Decoration { member },
+        }
+    }
+
+    /// A property-level decoration report (see
+    /// [`SkipFacet::PropertyDecoration`]). The property witness is
+    /// borrowed and copied into the report — the one place a skipped
+    /// property is cloned.
+    pub fn property_decoration(
+        element: &str,
+        property: &SkippedProperty,
+        member: &'static str,
+    ) -> Self {
+        Self {
+            element: element.to_string(),
+            facet: SkipFacet::PropertyDecoration {
+                property: property.clone(),
+                member,
+            },
+        }
+    }
+
+    /// An unrepresentable property type (see
+    /// [`SkipFacet::Unrepresentable`]). The property witness is
+    /// borrowed and copied into the report, as
+    /// [`Self::property_decoration`]'s is.
+    pub fn unrepresentable(
+        element: &str,
+        property: &SkippedProperty,
+        what: Cow<'static, str>,
+    ) -> Self {
+        Self {
+            element: element.to_string(),
+            facet: SkipFacet::Unrepresentable {
+                property: property.clone(),
+                what,
+            },
+        }
+    }
+
+    /// An element whose content is all unrepresentable (see
+    /// [`SkipFacet::EmptyElement`]): the element type is dropped.
+    pub fn empty_element(element: &str) -> Self {
+        Self {
+            element: element.to_string(),
+            facet: SkipFacet::EmptyElement,
+        }
+    }
+
+    /// A relationship type declared across several distinct endpoint
+    /// pairs (see [`SkipFacet::AmbiguousType`], ADR-0668): it defines
+    /// no graph type at all.
+    pub fn ambiguous_type(rel_type: &str) -> Self {
+        Self {
+            element: rel_type.to_string(),
+            facet: SkipFacet::AmbiguousType,
+        }
+    }
+
+    /// One endpoint's cardinality report (see [`SkipFacet::Cardinality`]).
+    pub fn cardinality(rel_id: &str, end: &'static str) -> Self {
+        Self {
+            element: rel_id.to_string(),
+            facet: SkipFacet::Cardinality { end },
+        }
+    }
+
+    /// The report's `property` cell — the skipped property's id, read
+    /// from the facet; `None` for the element-level facets, which
+    /// carry no witness by construction.
+    #[must_use]
+    pub fn property(&self) -> Option<&SkippedProperty> {
+        match &self.facet {
+            SkipFacet::PropertyDecoration { property, .. }
+            | SkipFacet::Unrepresentable { property, .. } => Some(property),
+            SkipFacet::Decoration { .. }
+            | SkipFacet::EmptyElement
+            | SkipFacet::AmbiguousType
+            | SkipFacet::Cardinality { .. } => None,
+        }
+    }
+
+    /// The report's `kind` cell — the closed vocabulary's token,
+    /// rendered from the facet.
+    #[must_use]
+    pub fn kind(&self) -> SkipKind {
+        match self.facet {
+            SkipFacet::Decoration { .. }
+            | SkipFacet::PropertyDecoration { .. }
+            | SkipFacet::Cardinality { .. } => SkipKind::NoEquivalent,
+            SkipFacet::Unrepresentable { .. } => SkipKind::NotRepresentableType,
+            SkipFacet::EmptyElement => SkipKind::EmptyElement,
+            SkipFacet::AmbiguousType => SkipKind::AmbiguousRelationshipType,
+        }
+    }
+
+    /// The report's `message` cell — the human-readable report, in the
+    /// reference contract's exact templates, rendered from the facet:
+    /// `"<what> on <where>"`, a property named by its resolved
+    /// database name.
+    #[must_use]
+    pub fn message(&self) -> String {
+        match &self.facet {
+            SkipFacet::Decoration { member } => format!("{member} on {}", self.element),
+            SkipFacet::PropertyDecoration { property, member } => {
+                format!("{member} on {}.{}", self.element, property.name)
+            }
+            SkipFacet::Unrepresentable { property, what } => {
+                format!(
+                    "{what} {}.{} (not representable)",
+                    self.element, property.name
+                )
+            }
+            SkipFacet::EmptyElement => {
+                format!("element type {} has no representable content", self.element)
+            }
+            SkipFacet::AmbiguousType => format!(
+                "relationship type {} is declared by multiple entries, none of which is applied",
+                self.element
+            ),
+            SkipFacet::Cardinality { end } => format!("cardinality on {}.{end}", self.element),
+        }
+    }
+}
+
+/// The answer's own ordering (ADR-0826): by message first — the
+/// reference's sort — with the full report as the deterministic
+/// tiebreak, so equal reports sort adjacent for the dedup. Equality is
+/// the ordering's: two reports answering identical cells compare
+/// equal, whatever their facet.
+impl Ord for SkipReport {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.message()
+            .cmp(&other.message())
+            .then_with(|| self.element.cmp(&other.element))
+            .then_with(|| self.property().cmp(&other.property()))
+            .then_with(|| self.kind().cmp(&other.kind()))
+    }
+}
+
+impl PartialOrd for SkipReport {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for SkipReport {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for SkipReport {}
 
 /// The conversion's result: the compiled CIP-176 body and the skip
-/// reports — the descriptive constructs the conversion left out, each
-/// as `"<what> on <where>"`, distinct and sorted.
+/// reports — the constructs the conversion left out, each one
+/// structured report, distinct and sorted by message (ADR-0826).
 #[derive(Debug, Clone, PartialEq)]
 pub struct GraphTypeMapping {
     /// The compiled graph-type body, in the parser's canonical form.
     pub body: GraphTypeBody,
-    /// What the conversion skipped, distinct and sorted.
-    pub skipped: Vec<String>,
+    /// What the conversion skipped, distinct and sorted by message.
+    pub skipped: Vec<SkipReport>,
 }
 
 /// Compile a decoded ontology document into the CIP-176 graph-type
@@ -160,18 +431,27 @@ pub struct GraphTypeMapping {
 /// name that would be declared or asserted, two properties resolving to
 /// one name, or a non-positive vector dimension (ADR-0364 §5.4).
 pub fn to_graph_type_body(doc: &GraphModel) -> Result<GraphTypeMapping, OntologyError> {
-    let mut skipped: Vec<String> = Vec::new();
+    let mut skipped: Vec<SkipReport> = Vec::new();
     let mut constraints: Vec<GraphTypeConstraintSpec> = Vec::new();
-    // Relationship entries first — an endpoint that resolves to no node
-    // is a relationship's own failure — then node entries; the body's
-    // element order is each map's document order. Both halves push
-    // into the two accumulators — the skip reports and the constraint
-    // definitions — the same threading, so neither returns a second
-    // vector for the caller to splice.
-    let edge_types = compile_relationship_types(doc, &mut skipped, &mut constraints)?;
+    // Finalize edge specs after node compilation so endpoints naming a
+    // dropped node (no representable content) emit plain label
+    // references (`implies: false`) instead of naming an undeclared
+    // node type.
+    let compiled_edges = compile_relationship_types(doc, &mut skipped, &mut constraints)?;
     let node_types = compile_node_types(doc, &mut skipped, &mut constraints)?;
+    let declared_node_labels: HashSet<&SmallName> = node_types
+        .iter()
+        .map(|spec| &spec.identifying_label)
+        .collect();
+    let edge_types = compiled_edges
+        .into_iter()
+        .map(|edge| edge.into_spec(&declared_node_labels))
+        .collect();
 
-    // The mapper's one reported shape: distinct, sorted.
+    // The mapper's one reported shape (ADR-0826): distinct, sorted by
+    // message — the reference's ordering — through the report's own
+    // `Ord` (message first, the full report as the tiebreak), so equal
+    // reports sort adjacent for the dedup.
     skipped.sort();
     skipped.dedup();
 
@@ -186,67 +466,6 @@ pub fn to_graph_type_body(doc: &GraphModel) -> Result<GraphTypeMapping, Ontology
     })
 }
 
-/// One relationship entry's record in its type's group (ADR-0668): the
-/// declaring entry's id, the entry, and its resolved endpoint pair —
-/// named, so the group's consumers read fields instead of counting
-/// tuple positions.
-struct TypeRecord<'a> {
-    /// The entry's id in the document's map.
-    key: &'a str,
-    /// The declaring entry.
-    entry: &'a Relationship,
-    /// The entry's resolved endpoint pair.
-    pair: ResolvedPair<'a>,
-}
-
-/// The relationship half of the conversion (ADR-0668): every entry's
-/// endpoints resolved and grouped by the entry's type, then the
-/// per-type declaration verdict — a type's resolved endpoint pairs
-/// decide whether it defines a graph type, and the verdict is reached
-/// before any payload compiles, so a skipped type's declarations never
-/// refuse the document. The groups keep first-declaration order, so
-/// the body's edge order is the entries' document order. The answer is
-/// the compiled edge type specs; the constraint definitions accumulate
-/// into `constraints`.
-fn compile_relationship_types(
-    doc: &GraphModel,
-    skipped: &mut Vec<String>,
-    constraints: &mut Vec<GraphTypeConstraintSpec>,
-) -> Result<Vec<GraphTypeEdgeTypeSpec>, OntologyError> {
-    let mut edge_types = Vec::with_capacity(doc.relationships.len());
-    let mut by_type: IndexMap<&str, Vec<TypeRecord>> =
-        IndexMap::with_capacity(doc.relationships.len());
-    for (key, entry) in &doc.relationships {
-        // The published schema requires the `type` member and the
-        // library's decode enforces it; the empty-string spelling is
-        // the one form that still reaches the converter, and it fails
-        // here naming the entry.
-        if entry.r#type.is_empty() {
-            return Err(ElementKind::Relationship.mapping(key, "has no type."));
-        }
-        let pair = ResolvedPair {
-            from: endpoint(key, "from", &entry.from, &doc.nodes)?,
-            to: endpoint(key, "to", &entry.to, &doc.nodes)?,
-        };
-        by_type
-            .entry(entry.r#type.as_str())
-            .or_default()
-            .push(TypeRecord {
-                key: key.as_str(),
-                entry,
-                pair,
-            });
-    }
-    for (rel_type, records) in &by_type {
-        if let TypeVerdict::Compiled(compiled) = compile_declared_type(rel_type, records, skipped)?
-        {
-            edge_types.push(compiled.spec);
-            constraints.extend(compiled.constraints);
-        }
-    }
-    Ok(edge_types)
-}
-
 /// The node half of the conversion: one node type spec per entry with
 /// the duplicate-label gate (ADR-0668) and the all-unrepresentable
 /// drop verdict — a node entry whose content is all unrepresentable
@@ -257,7 +476,7 @@ fn compile_relationship_types(
 /// constraint definitions accumulate into `constraints`.
 fn compile_node_types(
     doc: &GraphModel,
-    skipped: &mut Vec<String>,
+    skipped: &mut Vec<SkipReport>,
     constraints: &mut Vec<GraphTypeConstraintSpec>,
 ) -> Result<Vec<GraphTypeNodeTypeSpec>, OntologyError> {
     let mut node_types = Vec::with_capacity(doc.nodes.len());
@@ -285,12 +504,7 @@ fn compile_node_types(
                 ),
             ));
         }
-        let element = Element {
-            key: key.as_str(),
-            kind: ElementKind::Node,
-            properties: &entry.properties,
-            constraints: &entry.constraints,
-        };
+        let element = Element::of_node(key, entry);
         // The one element-compilation prelude: declarations, resolution
         // tables and every element-level skip report (the optional
         // labels included, ADR-0667).
@@ -302,7 +516,7 @@ fn compile_node_types(
         // constraints stay as definitions on the label, aimed without
         // implying a declared node type.
         let spec = if compiled.declarations.is_empty() && entry.labels.implied.is_empty() {
-            skipped.push(format!("element type {} has no representable content", key));
+            skipped.push(SkipReport::empty_element(key));
             None
         } else {
             Some(GraphTypeNodeTypeSpec {
@@ -326,172 +540,6 @@ fn compile_node_types(
     Ok(node_types)
 }
 
-/// One type's compiled declaration (ADR-0668): the edge type spec its
-/// single declared pair builds and that pair's compiled constraints.
-struct CompiledType {
-    spec: GraphTypeEdgeTypeSpec,
-    constraints: Vec<GraphTypeConstraintSpec>,
-}
-
-/// One type group's verdict (ADR-0668): compiled, or dropped for the
-/// one known reason — the type is declared across more than one
-/// distinct resolved endpoint pair, so it defines no graph type at
-/// all. The skip report is composed inside
-/// [`compile_declared_type`], where the reason is known, so the caller
-/// reads the verdict and never re-encodes the decision as a sentinel
-/// or re-derives the report.
-enum TypeVerdict {
-    /// The type's single declared pair, compiled — boxed to keep the
-    /// verdict's two shapes from tripling the decision's footprint
-    /// (the drop verdict carries nothing).
-    Compiled(Box<CompiledType>),
-    /// The type defines no graph type — no spec, no endpoint, property
-    /// or constraint rows; the type-level skip report is already
-    /// pushed, and the vocabulary alone seeds the load.
-    Dropped,
-}
-
-/// One type group's decision (ADR-0668): the conflicting-restatement
-/// refusal when a later entry restates the pair with a different
-/// declaration; the compiled declaration when the type declares
-/// exactly one pair (an identical restatement compiles once); the
-/// [`TypeVerdict::Dropped`] verdict when the type is declared across
-/// more than one endpoint pair. The group's records arrive in document
-/// order, so the first is the pair's declaration and each later record
-/// of the same pair restates it — the first entry's spelling is the
-/// one the spec carries.
-fn compile_declared_type<'a>(
-    rel_type: &str,
-    records: &[TypeRecord<'a>],
-    skipped: &mut Vec<String>,
-) -> Result<TypeVerdict, OntologyError> {
-    // A group is created by a push, so it is never empty.
-    let (first, rest) = records
-        .split_first()
-        .expect("a group is created by a push, so it is never empty");
-    if rest
-        .iter()
-        .any(|record| record.pair.labels() != first.pair.labels())
-    {
-        // Several distinct resolved pairs (ADR-0668): the type defines
-        // no graph type at all — no spec, no endpoint, property or
-        // constraint rows — and the type-level report is the type's
-        // one skip entry.
-        skipped.push(format!(
-            "relationship type {rel_type} is declared by multiple entries, none of which \
-             is applied"
-        ));
-        return Ok(TypeVerdict::Dropped);
-    }
-    let declaration = compiled_payload(first.key, rel_type, first.entry, skipped)?;
-    for record in rest {
-        let restated = compiled_payload(record.key, rel_type, record.entry, skipped)?;
-        if restated != declaration {
-            return Err(ElementKind::Relationship.mapping(
-                record.key,
-                format_args!(
-                    "restates the endpoint pair of relationship '{}' ({} from {} to {}) \
-                     with a different declaration; one endpoint pair, one declaration",
-                    first.key, rel_type, first.pair.from.label, first.pair.to.label
-                ),
-            ));
-        }
-    }
-    Ok(TypeVerdict::Compiled(Box::new(CompiledType {
-        spec: GraphTypeEdgeTypeSpec {
-            alias: None,
-            identifying_label: SmallName::from_name(rel_type),
-            properties: declaration.properties,
-            source: label_ref(first.pair.from.label, first.pair.from.implies),
-            target: label_ref(first.pair.to.label, first.pair.to.implies),
-        },
-        constraints: declaration.constraints,
-    })))
-}
-
-/// The compiled payload of one relationship declaration (ADR-0668):
-/// the entry's property declarations and constraint specs — the one
-/// structural comparison an identical restatement must match, so a
-/// field added to the compiled declaration joins the identity by
-/// construction. The entry's descriptive fields contribute their skip
-/// entries on the way: neither a declaration's nor a restatement's are
-/// applied, so each reports under its own id.
-fn compiled_payload(
-    key: &str,
-    rel_type: &str,
-    entry: &Relationship,
-    skipped: &mut Vec<String>,
-) -> Result<PairPayload, OntologyError> {
-    let element = Element {
-        key,
-        kind: ElementKind::Relationship,
-        properties: &entry.properties,
-        constraints: &entry.constraints,
-    };
-    // The one element-compilation prelude (a relationship entry's
-    // endpoint cardinalities report beside it — they are the entry's).
-    let compiled = element.compile(ElementDecorations::of_relationship(entry), skipped)?;
-    cardinality_skips(skipped, key, "from", &entry.from);
-    cardinality_skips(skipped, key, "to", &entry.to);
-    Ok(PairPayload {
-        properties: compiled.declarations,
-        constraints: element.constraint_specs(&compiled.names, label_ref(rel_type, true))?,
-    })
-}
-
-/// The compiled payload of one declaration (ADR-0668): the entry's
-/// property declarations and constraint specs, the unit the
-/// restatement policy compares.
-#[derive(PartialEq)]
-struct PairPayload {
-    properties: Vec<GraphTypePropertyType>,
-    constraints: Vec<GraphTypeConstraintSpec>,
-}
-
-/// One resolved relationship endpoint (ADR-0668): the label the target
-/// resolves to, and whether the reference names a declared element
-/// type.
-#[derive(Clone, Copy, PartialEq)]
-struct ResolvedEndpoint<'a> {
-    label: &'a str,
-    implies: bool,
-}
-
-/// One relationship entry's resolved endpoint pair (ADR-0668): the two
-/// resolved endpoints — the pair an entry declares, the restatement
-/// policy's key and the per-type declaration count's unit.
-#[derive(Clone, Copy, PartialEq)]
-struct ResolvedPair<'a> {
-    from: ResolvedEndpoint<'a>,
-    to: ResolvedEndpoint<'a>,
-}
-
-impl ResolvedPair<'_> {
-    /// The pair's identity (ADR-0668): the two endpoint labels — two
-    /// spellings of one endpoint (a node reference and a label-only
-    /// reference naming the same label) resolve to the same endpoint,
-    /// and the reference's `implies` bit is an artifact of the
-    /// spelling, not of the endpoint.
-    fn labels(&self) -> (&str, &str) {
-        (self.from.label, self.to.label)
-    }
-}
-
-/// The skip entry one endpoint's cardinality contributes, in the
-/// `cardinality on <relationship>.<end>` shape.
-fn cardinality_skips(
-    skips: &mut Vec<String>,
-    rel_id: &str,
-    end: &str,
-    target: &RelationshipTarget,
-) {
-    let carried =
-        target.count.is_some() || target.min_count.is_some() || target.max_count.is_some();
-    if carried {
-        skips.push(format!("cardinality on {rel_id}.{end}"));
-    }
-}
-
 /// The mapping error for a node entry with no identifying label — the
 /// one construction the endpoint resolution and the node loop share (a
 /// spec-valid node can lack one; the converter fails it, ADR-0364
@@ -500,103 +548,13 @@ fn no_identifying_label(node_id: &str) -> OntologyError {
     ElementKind::Node.mapping(node_id, "has no identifying label.")
 }
 
-/// The endpoint references' carried-string rule — the one deliberate
-/// divergence from the element decorations' empty-only `carried` (in
-/// `element.rs`): whitespace-only `node` and `label` values count as
-/// absent (the crate's model carries both as plain strings, empty
-/// meaning absent), so a blank reference never resolves as a name. The
-/// rules are named differently so the divergence is visible at every
-/// call site.
-fn carried_trimmed(value: &str) -> Option<&str> {
-    (!value.trim().is_empty()).then_some(value)
-}
-
-/// One resolved relationship endpoint: a target naming a node resolves
-/// to that node's identifying label (a label the target also carries
-/// must spell it exactly), a label-only target is a plain label
-/// reference with no declared-type implication, and a target with
-/// neither names no node at all. Endpoint references resolve through
-/// the document's own `nodes` map — it is keyed by the entry id
-/// already, so no second index is built over it.
-fn endpoint<'a>(
-    rel_id: &str,
-    end: &str,
-    target: &'a RelationshipTarget,
-    nodes: &'a IndexMap<String, Node>,
-) -> Result<ResolvedEndpoint<'a>, OntologyError> {
-    // The unknown-node refusal, composed through the one relationship
-    // Mapping envelope.
-    let unknown = |node_id: &str| {
-        ElementKind::Relationship.mapping(
-            rel_id,
-            format_args!("references unknown '{end}' node '{node_id}'."),
-        )
-    };
-    // The two-field decision in one match — the node reference and the
-    // label, each carried or absent (whitespace-only counts as
-    // absent): a named node with an optional exact label, a label-only
-    // reference, or neither.
-    match (
-        carried_trimmed(&target.node),
-        carried_trimmed(&target.label),
-    ) {
-        // The node reference resolves first, before the label check: a
-        // target naming a node maps to that node's identifying label
-        // (an explicit label must spell it exactly).
-        (Some(node_id), label) => {
-            let node = nodes.get(node_id).ok_or_else(|| unknown(node_id))?;
-            let identifier = node
-                .labels
-                .identifier
-                .as_deref()
-                .ok_or_else(|| no_identifying_label(node_id))?;
-            // A carried label has exactly one effect — it must spell
-            // the resolved identifier — so it is one guard: the
-            // refusal names the label it refused, and the
-            // carried/absent split stays visible in the tuple match
-            // above.
-            if let Some(label) = label.filter(|label| *label != identifier) {
-                return Err(ElementKind::Relationship.mapping(
-                    rel_id,
-                    format_args!(
-                        "references '{end}' node '{node_id}' with label '{label}', \
-                         which the node does not have."
-                    ),
-                ));
-            }
-            Ok(ResolvedEndpoint {
-                label: identifier,
-                implies: true,
-            })
-        }
-        // A label-only target: a plain label reference with no
-        // declared-type implication.
-        (None, Some(label)) => Ok(ResolvedEndpoint {
-            label,
-            implies: false,
-        }),
-        // Neither: the target names no node and no label — the
-        // published schema accepts the empty target, and the body
-        // cannot express an endpoint that names nothing, so the
-        // refusal is the target's own, naming the entry, the end and
-        // the rule.
-        (None, None) => Err(ElementKind::Relationship.mapping(
-            rel_id,
-            format_args!(
-                "has a '{end}' target naming neither a node nor a label; a target names \
-                 a node or a label"
-            ),
-        )),
-    }
-}
-
 /// An endpoint or constraint label reference in the parser's canonical
 /// `(:Label =>)` shape: no alias, and `implies` set when the reference
 /// names a declared element type.
-fn label_ref(label: &str, implies: bool) -> GraphTypeElementRef {
+fn label_ref(label: impl Into<SmallName>, implies: bool) -> GraphTypeElementRef {
     GraphTypeElementRef::InSitu {
         alias: None,
-        label: SmallName::from_name(label),
+        label: label.into(),
         implies,
     }
 }

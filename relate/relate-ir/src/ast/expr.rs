@@ -62,11 +62,23 @@ pub enum Expr {
         args: Vec<Expr>,
     },
     CountStar,
+    /// The value of the enclosing [`Expr::Case::operand`]: names the
+    /// once-evaluated test operand inside the arm predicates. The executor
+    /// evaluates the operand first, parks its value in a hidden row column,
+    /// and runs the arm predicates against that row, where this node reads
+    /// it back. Evaluated anywhere else it is an internal error, never a
+    /// value.
+    CaseOperand,
     Case {
+        /// The simple form's test operand when it is not a stable read: the
+        /// executor evaluates it once per CASE evaluation and every arm
+        /// predicate reads that value through [`Expr::CaseOperand`]. `None`
+        /// for the searched form and for a stable operand, which the parser
+        /// repeats in each predicate.
+        operand: Option<Box<Expr>>,
         /// `(predicate, result)` pairs, evaluated as booleans in order. The
-        /// parser lowers a simple-CASE test operand into each arm's equality
-        /// comparison, so the searched form is the only one that reaches the
-        /// executor.
+        /// parser lowers a simple-CASE test operand into each arm's
+        /// predicate, so every arm is a predicate whatever the CASE form.
         when_then: Vec<(Expr, Expr)>,
         else_expr: Option<Box<Expr>>,
     },
@@ -423,6 +435,23 @@ impl BinaryOp {
             BinaryOp::And => Some(false),
             BinaryOp::Or => Some(true),
             _ => None,
+        }
+    }
+}
+
+/// The unary-operator vocabulary's token spelling, [`BinaryOp::as_str`]'s
+/// sibling — the one spelling home every unary-operator-naming site reads
+/// (the plan-cache hit veto's kind fold among them), so no site re-spells
+/// the vocabulary.
+impl UnaryOp {
+    /// The operator's Cypher token.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UnaryOp::Not => "NOT",
+            UnaryOp::Plus => "+",
+            UnaryOp::Minus => "-",
+            UnaryOp::IsNull => "IS NULL",
+            UnaryOp::IsNotNull => "IS NOT NULL",
         }
     }
 }

@@ -473,6 +473,7 @@ impl Graph {
         self.fold_adjacency_at_watermark(horizon);
         self.sealed_out.compact();
         self.sealed_in.compact();
+        self.refresh_two_hop_stats();
     }
 
     /// The checkpoint pass's fold half, without the trailing compaction —
@@ -544,6 +545,12 @@ impl Graph {
         self.out_side().typed_len(node, std::iter::once(type_id)) as u64
     }
 
+    /// One node's in-degree on one rel type (the incoming typed adjacency
+    /// chunk length) — the incoming twin of [`Graph::out_chunk_len`].
+    pub(crate) fn in_chunk_len(&self, node: NodeId, type_id: u32) -> u64 {
+        self.in_side().typed_len(node, std::iter::once(type_id)) as u64
+    }
+
     /// A node's out-adjacency chunks, one `(rel type, out-degree)` pair
     /// per chunk: the module's one `(type, count)` chunk enumeration
     /// ([`hop_counts`], which the adjacency-delta estimate already
@@ -556,6 +563,16 @@ impl Graph {
     /// which this accessor deliberately does not replace.
     pub(super) fn out_chunks(&self, node: NodeId) -> Vec<(u32, u64)> {
         self.out_side()
+            .hop_counts(node)
+            .into_iter()
+            .map(|c| (c.type_id, c.hops as u64))
+            .collect()
+    }
+
+    /// A node's in-adjacency chunks, one `(rel type, in-degree)` pair per
+    /// chunk — the incoming twin of [`Graph::out_chunks`].
+    pub(super) fn in_chunks(&self, node: NodeId) -> Vec<(u32, u64)> {
+        self.in_side()
             .hop_counts(node)
             .into_iter()
             .map(|c| (c.type_id, c.hops as u64))
@@ -763,14 +780,37 @@ impl Graph {
     ) -> std::result::Result<(), E> {
         // Copy the hop ids, then drop the store guard before visiting.
         // `IdVec`'s lock is not re-entrant. The variable-length walker
-        // (`pattern_walk::walk_var_length`) and the GPM descent
-        // (`gpm_rel_dfs`) call back into this same map from `f`; holding
-        // the guard across that call deadlocks on the second hop. The walk
-        // is the delta+sealed merge at `ts` (ADR-0551), delta first.
+        // (`pattern_walk::walk_var_length`) calls back into this same map
+        // from `f`; holding the guard across that call deadlocks on the
+        // second hop. The GPM machine collects each level's hops into its
+        // own frame instead, but the discipline stands for every caller.
+        // The walk is the delta+sealed merge at `ts` (ADR-0551), delta first.
         ids.clear();
         side.copy_hop_ids(id, ts, types, ids);
-        for &rid in ids.iter() {
-            if let Some((start, end)) = self.rel_ends_at(rid, ts) {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        // Resolve visible endpoints in bounded 32-edge stack chunks (768 B,
+        // keeping deep recursive var-length stacks compact) under one `rels`
+        // read guard per chunk, dropping the guard before invoking `f` so
+        // re-entrant callers cannot deadlock and supernodes exit early without
+        // heap allocation.
+        const CHUNK: usize = 32;
+        let mut resolved = [(0i64, 0i64, 0i64); CHUNK];
+        for chunk in ids.chunks(CHUNK) {
+            let mut len = 0usize;
+            {
+                let rels = self.rels.read_guard();
+                for &rid in chunk {
+                    if let Some(vers) = rels.get(&rid) {
+                        if let Some(v) = visible_version(vers, ts) {
+                            resolved[len] = (rid, v.live.start, v.live.end);
+                            len += 1;
+                        }
+                    }
+                }
+            }
+            for &(rid, start, end) in &resolved[..len] {
                 f(rid, start, end)?;
             }
         }

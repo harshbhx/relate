@@ -16,6 +16,7 @@ use crate::row::Row;
 mod budget;
 mod idlists;
 mod spelled;
+mod value_frame;
 
 pub(crate) use spelled::is_internal_column;
 
@@ -27,6 +28,8 @@ pub(crate) use budget::{
 };
 pub(crate) use idlists::{intersect_ids, union_ids};
 use spelled::SpelledNames;
+use value_frame::ActiveValueStack;
+pub(crate) use value_frame::{ActiveValueFrame, ValueScopeGuard};
 
 /// The distinct labels of `labels`, in first-occurrence order — the one
 /// dedup every label-accounting walk rides (live-label bumps, net
@@ -98,6 +101,7 @@ pub struct ExecGraph<'a> {
     /// executor's synthetic columns can be told from a user's binding
     /// that spells the same prefix (REL8-1732).
     spelled: SpelledNames,
+    active_values: ActiveValueStack,
     /// The attached property store resolved for this statement (ADR-0665
     /// A/B, the per-read chain's one resolution): filled by the first
     /// property read and reused for the statement's lifetime — the
@@ -160,12 +164,13 @@ impl<'a> ExecGraph<'a> {
     }
 
     /// Consistency-windowed proof that `typed_adj_len` is exact and endpoint-label
-    /// homogeneous for `(dir, type_ids, req_labels)` (ADR-0739).
+    /// homogeneous for `(dir, type_ids, req_labels, any_of_labels)` (ADR-0739).
     pub(crate) fn exact_degree_proof(
         &self,
         dir: relate_ir::Direction,
         type_ids: &[u32],
         req_labels: &[u32],
+        any_of_labels: Option<&[u32]>,
     ) -> Option<crate::graph::HomogeneityProof> {
         if !self.sees_exact_base_stats() {
             return None;
@@ -175,7 +180,32 @@ impl<'a> ExecGraph<'a> {
             dir,
             type_ids,
             req_labels,
+            any_of_labels,
         )
+    }
+
+    /// Consistency-windowed proof that every `(src_i, dst_i, src_j, dst_j)`
+    /// endpoint orientation pair in `required_disjoint_pairs` has disjoint
+    /// source or disjoint target node populations on this snapshot.
+    ///
+    /// Returns `false` whenever the view cannot consult exact committed stats
+    /// (uncommitted `WriteScratch` changes, in-flight base write window, or
+    /// older pinned snapshot) or when any pair shares a live multi-label node.
+    pub(crate) fn exact_endpoint_pairs_disjoint(
+        &self,
+        filters: &[crate::graph::EndpointLabelFilter],
+        required_disjoint_pairs: &[(usize, usize, usize, usize)],
+    ) -> bool {
+        if !self.sees_exact_base_stats() {
+            return false;
+        }
+        self.base
+            .windowed_endpoint_pairs_disjoint(
+                || self.sees_exact_base_stats(),
+                filters,
+                required_disjoint_pairs,
+            )
+            .unwrap_or(false)
     }
 
     /// Re-verify after an optimistic `O(V)` degree loop that no write started,
@@ -186,8 +216,8 @@ impl<'a> ExecGraph<'a> {
 
     /// Whether this view reads its committed snapshot unchanged: no write
     /// scratch, or one with no changes yet (an explicit transaction always
-    /// carries a scratch, even when it only reads). The vector matrix
-    /// (ADR-0705) serves only such views; a view with its own uncommitted
+    /// carries a scratch, even when it only reads). The vector companion
+    /// (ADR-0424) serves only such views; a view with its own uncommitted
     /// writes scans `Value`s, which read those writes.
     pub(crate) fn has_no_pending_writes(&self) -> bool {
         self.scratch
@@ -312,6 +342,7 @@ impl<'a> ExecGraph<'a> {
             transaction_clock: None,
             csv: CsvReader::new(base.csv_policy()),
             spelled: SpelledNames::default(),
+            active_values: ActiveValueStack::default(),
             serving_store: std::cell::OnceCell::new(),
         }
     }
@@ -383,13 +414,24 @@ impl<'a> ExecGraph<'a> {
     /// Check the attached [`CancelToken`], returning
     /// `Error::Cancelled` (`query cancelled`) once it is cancelled. Called at
     /// row-production points and inside long loops; a view without a token is
-    /// never cancelled. See ADR-0111.
+    /// never cancelled. See ADR-0111. The read itself is
+    /// [`CancelToken::check`], the one canonical poll — the same read the
+    /// comparison-only evaluation entries take through
+    /// [`Self::cancel_token`].
     #[inline]
     pub(crate) fn check_cancelled(&self) -> Result<()> {
-        match self.cancel {
-            Some(token) if token.is_cancelled() => Err(relate_core::Error::cancelled()),
-            _ => Ok(()),
-        }
+        relate_core::check_cancelled(self.cancel)
+    }
+
+    /// The statement's bare [`CancelToken`] handle — the cancellation
+    /// capability the comparison-only evaluation entries carry (they hold
+    /// no view, so they cannot charge, but a regex match must still poll:
+    /// ADR-0763 bounds one backtracking attempt, not the row batch
+    /// around it). `None` for views that do not participate in
+    /// cancellation (tests, diagnostics, the same set as
+    /// [`Self::check_cancelled`]'s `None`).
+    pub(crate) fn cancel_token(&self) -> Option<&CancelToken> {
+        self.cancel
     }
 
     /// Sample one hot-loop iteration against the statement-wide cancellation
@@ -494,12 +536,22 @@ impl<'a> ExecGraph<'a> {
     /// statement. Every statement entry calls this and nothing else; the
     /// budget tests call it with an empty plan for the reset alone.
     ///
+    /// The active VALUE stack is NOT reset here: every publication of it
+    /// is an RAII guard that pops in `Drop`, so the stack is empty at
+    /// every statement entry by construction — stated as the entry's own
+    /// assertion, so a leaked guard fails at its source instead of being
+    /// papered over by the next statement's cleanup.
+    ///
     /// The returned row is the statement's single root seed — the row its
     /// driving operator starts from, minted here so both entries take it from
     /// one home instead of fabricating it inline. A statement root drives
     /// exactly one row (ADR-0687 decision 6), which is why the plan grade
     /// measures store reads per execution and divides by no input count.
     pub(crate) fn begin_statement(&self, plan: &LogicalPlan) -> Row {
+        debug_assert!(
+            self.active_values.is_empty(),
+            "the active VALUE stack is empty at statement entry — a publication leaked its guard"
+        );
         self.csv.begin_statement();
         self.reset_statement();
         self.nested_evals().reset();
@@ -540,6 +592,12 @@ impl<'a> ExecGraph<'a> {
         names: impl IntoIterator<Item = &'n str>,
     ) -> String {
         self.spelled.uncolliding_prefix(base, names)
+    }
+
+    /// The statement's hidden CASE-operand row column (see
+    /// [`SpelledNames::case_operand_slot`]), resolved once per statement.
+    pub(crate) fn case_operand_slot(&self) -> std::sync::Arc<str> {
+        self.spelled.case_operand_slot()
     }
 
     pub fn stats(&self) -> QueryStats {
@@ -709,6 +767,16 @@ impl<'a> ExecGraph<'a> {
         ids
     }
 
+    /// O(1) one-sided upper bound on live relationships (base `approx_rel_count`
+    /// plus overlay-created relationships), never scanning or allocating.
+    pub(crate) fn rel_count_upper_bound(&self) -> usize {
+        let base = self.base.approx_rel_count();
+        match self.scratch {
+            Some(cell) => base.saturating_add(cell.borrow().batch.created_rels.len()),
+            None => base,
+        }
+    }
+
     /// Split the base node store's dense span into up to `num_partitions`
     /// disjoint [`NodeScanRange`] slices; the last partition carries
     /// `include_overflow: true` so overflow side-map and overlay-created nodes
@@ -859,6 +927,8 @@ mod seek;
 mod unique;
 mod validation;
 mod virtual_nodes;
+#[cfg(not(target_arch = "wasm32"))]
+mod worker_view;
 mod writes;
 
 pub(crate) use materialize::MaterializeCache;
@@ -866,6 +936,8 @@ pub(crate) use reads::ScanNode;
 pub(crate) use redo_log::ValidatedCatalog;
 pub(crate) use unique::{tuples_equal, UniqueKey};
 pub(crate) use virtual_nodes::{lookup_virtual_node, register_virtual_node};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use worker_view::SharedReadView;
 
 pub use scratch::{ScratchCheckpoint, StatementMark, WriteScratch};
 

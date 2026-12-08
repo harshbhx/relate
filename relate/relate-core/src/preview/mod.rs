@@ -13,7 +13,7 @@
 //! ADR-0593 and ADR-0741: a built-in surface whose contract tracks a
 //! non-final external spec — the `ontology` row gates the
 //! `db.ontology.*` procedure family, the `dbms.listCapabilities` row
-//! `ontology.supported.version`, and, through the namespace registry's
+//! `ontology.supported_version`, and, through the namespace registry's
 //! one fixed-namespace → feature mapping, the `system_ontologies`
 //! namespace's visibility. (b) ADR-0497: a
 //! *name admission* gate — a function name an approved CIP adds that no
@@ -104,6 +104,7 @@ closed_vocabulary!(
         Float16,
         PathConstruction,
         Chronological,
+        GqlValue,
     ]
 );
 
@@ -396,7 +397,7 @@ preview_feature_registry! {
          `system_ontologies` namespace's visibility through the namespace registry's \
          mapping (ADR-0593 — the namespace exists to host this feature's stored \
          document, so its listing advertises the same non-final surface the procedures \
-         do), and the `dbms.listCapabilities` row `ontology.supported.version` \
+         do), and the `dbms.listCapabilities` row `ontology.supported_version` \
          (ADR-0741 — the supported-spec-version fact ontology tooling reads, absent \
          while the opt-in is off like every other surface of the feature). Row, \
          mapping and gates are removed once the spec and CIP-287 are final.",
@@ -453,13 +454,13 @@ preview_feature_registry! {
     (
         CollectionZip,
         "The `coll.zip` collection function, admitted at name admission \
-         (ADR-0497). Hidden (ADR-0756): the scope name resolves through \
-         no preview source, so the function name is never callable or \
-         listed — its disabled form is the ordinary unknown-function \
-         rejection, which advertises nothing.",
+         (ADR-0497): callable and `SHOW FUNCTIONS`-listed only while this \
+         feature is enabled. A name gate hides a name, never a syntax — \
+         while disabled the name answers as the registry's ordinary \
+         unknown-function rejection, never the authored opt-in error, \
+         which would advertise a name the catalogue must not list.",
         "coll-zip",
-        [GateSite::NameAdmission],
-        hidden("the `coll.zip` function is not available"),
+        [GateSite::NameAdmission]
     ),
     (
         CollectionHas,
@@ -545,6 +546,14 @@ preview_feature_registry! {
          there is no authored disabled-error.",
         "vortex-store",
         [GateSite::GatedElsewhere]
+    ),
+    (
+        GqlValue,
+        "GQL `VALUE` definitions: leading `VALUE <binding> = <expr>` \
+         constant definitions at the head of a procedure specification. \
+         Detected on the parsed AST.",
+        "gql-value",
+        [GateSite::AstDetector(DetectorKind::GqlValue)]
     ),
 }
 

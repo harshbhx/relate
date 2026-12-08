@@ -10,7 +10,10 @@
 //! the relationship identity). The pipelines live in child modules —
 //! [`load`] (parse the walked vault into the graph),
 //! [`checkpoint`] (render the graph back into the vault),
-//! [`journal`], [`manifest`], [`vault`], and [`views`].
+//! [`journal`], [`manifest`], [`vault`], and [`views`] — and the
+//! label-key rule both pipelines enforce (ADR-0806) has its one shared
+//! home in [`label_keys`], with each pipeline keeping only its
+//! per-side wrapper.
 //!
 //! ## Load
 //!
@@ -518,6 +521,7 @@ pub(crate) fn snapshot_data_bytes(target: &StoreTarget) -> Result<u64> {
 
 mod checkpoint;
 mod journal;
+mod label_keys;
 mod load;
 mod manifest;
 mod ontology;
@@ -554,6 +558,40 @@ pub(crate) fn prepare_lease(
         ));
     }
     Ok(markdown.then_some(SnapshotCodecKind::Markdown))
+}
+
+/// Whether a caller-supplied VFS target (already known to hold no published
+/// sidecar manifest and no WAL at the default VFS prefix) may attach a virtual
+/// empty in-memory WAL for read-only loading (ADR-0807): allowed iff neither
+/// engine directory (`.relate/wal` nor `.cypherlite/wal`) holds WAL segments.
+pub(crate) fn admits_virtual_readonly_wal(target: &StoreTarget) -> Result<bool> {
+    let vfs = target.vfs();
+    for spelling in SidecarSpelling::ALL {
+        if crate::wal::has_segments(&*vfs, spelling.wal_dir())? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Construct a read-only native target for a never-bootstrapped markdown
+/// vault (ADR-0807): backed by the vault's native root VFS and an empty
+/// in-memory WAL, with no native lease or WAL directory on disk.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn unbootstrapped_readonly_target(
+    dir: std::path::PathBuf,
+    vfs: std::sync::Arc<dyn crate::Vfs>,
+) -> Result<StoreTarget> {
+    crate::on_vfs_with_empty_memory_wal(vfs, Some(dir), SnapshotCodecKind::Markdown)
+}
+
+/// Whether `vfs` holds unbootstrapped markdown-vault evidence: committed
+/// ontology evidence (`ontology.yaml` / `ontology.json` or a `relate.yaml`
+/// declaring `markdown.ontology`) or at least one non-hidden, non-reserved
+/// `.md` node file anywhere under the root.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn has_unbootstrapped_vault_evidence(vfs: &dyn crate::Vfs) -> Result<bool> {
+    Ok(ontology::has_committed_ontology_evidence(vfs)? || vault::has_node_file(vfs)?)
 }
 
 #[cfg(test)]

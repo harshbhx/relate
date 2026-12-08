@@ -133,6 +133,7 @@ pub(super) fn lower_clause(c: &cl::Clause) -> Result<mdb::Clause> {
                 .as_ref()
                 .map(lower_in_transactions)
                 .transpose()?,
+            origin: lower_call_origin(&cs.origin),
         },
         cl::Clause::StandaloneOrderBy(_) => {
             // Never reached: lower_clauses intercepts the paging clause
@@ -185,7 +186,7 @@ fn is_legacy_range_form(ix: &cl::CreateIndexClause) -> bool {
         && ix.properties.len() == 1
         && ix.with_properties.is_empty()
         && matches!(ix.options, cl::OptionsForm::Absent)
-        && matches!(ix.kind, cl::IndexKind::Range)
+        && matches!(&ix.kind, cl::IndexKind::Range)
         && ix
             .name
             .as_ref()
@@ -231,6 +232,22 @@ pub(super) fn schema_name(n: &cl::SchemaName) -> Result<String> {
     match n {
         cl::SchemaName::Literal(s) => Ok(s.clone()),
         cl::SchemaName::Parameter(_) => Err(nyi("schema name parameter")),
+    }
+}
+
+/// The lowering of a `CALL` subquery's origin (parser → IR), one variant
+/// to one variant.
+fn lower_call_origin(origin: &cl::CallOrigin) -> mdb::CallOrigin {
+    match origin {
+        cl::CallOrigin::Written => mdb::CallOrigin::Written,
+        cl::CallOrigin::Synthesized => mdb::CallOrigin::Synthesized,
+        cl::CallOrigin::LocalProcedure { name, output } => mdb::CallOrigin::LocalProcedure {
+            name: name.clone(),
+            output: match output {
+                cl::ProcedureOutput::Void => mdb::ProcedureOutput::Void,
+                cl::ProcedureOutput::Yields => mdb::ProcedureOutput::Yields,
+            },
+        },
     }
 }
 
@@ -345,7 +362,7 @@ fn call_label_or_source(
 fn unwrapped_call_source<'a>(parsed: &cl::Expr, src: &'a str) -> Option<&'a str> {
     let mut inner = parsed;
     let mut text = src;
-    while let cl::Expr::Paren(p) = inner {
+    while let cl::ExprKind::Paren(p) = &inner.kind {
         let stripped = text
             .strip_prefix('(')
             .and_then(|s| s.strip_suffix(')'))
@@ -353,7 +370,7 @@ fn unwrapped_call_source<'a>(parsed: &cl::Expr, src: &'a str) -> Option<&'a str>
         inner = p;
         text = stripped;
     }
-    if !matches!(inner, cl::Expr::FunctionCall(_)) {
+    if !matches!(&inner.kind, cl::ExprKind::FunctionCall(_)) {
         return None;
     }
     text.find('(').map(|open| &text[open..])

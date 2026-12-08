@@ -167,10 +167,12 @@ when admission produced a receipt the same args also carry `PeakLogicalBytes`
 (ADR-0501); on a `MATCH` operator `PatternEngine` names the store's
 `RELATE_PATTERN_ENGINE` mode, and a PROFILE tree's served `MATCH` clause
 also carries `KernelRung` — `chain` (with `KernelHops`), `hub-star`,
-`frontier-nfa`, or `walker` — the ADR-0538 traversal-rung fact; and on an
-operator that ran a vector similarity scan, `VectorScanMatrix` +
-`VectorScanValue` together — the scans the packed matrix and the `Value`
-sweep each served, ADR-0705),
+`frontier-nfa`, `shortest-route`, or `walker` — the ADR-0538 traversal-rung fact; and on an
+operator that ran a vector similarity scan, `VectorScanValue` +
+`VectorScanCompanion` together — the scans the exact `Value` sweep and the
+binary companion's prune-and-rerank each served, ADR-0424 (approximate ids,
+exact scores, recall set by the expansion factor, ADR-0801); the packed
+matrix was deleted, ADR-0786),
 `identifiers` (list of strings, possibly empty), `children` (list of child
 dicts, absent when the operator has none), and `warnings` (list of warning
 names — `EstimationMiss`, `CartesianProduct`, `AllNodesScan`,
@@ -489,7 +491,7 @@ engine's own text, verbatim. An engine error maps by its typed
 | `Semantic` carrying the `AccessMode:` token (a write, read-write or schema statement under a READ access mode, ADR-0742) | `Neo.ClientError.Statement.AccessMode` |
 | `Cancelled` (the caller's own `CancelToken`) | `Neo.ClientError.Transaction.TransactionTimedOut` |
 | `Conflict` (`write-write conflict`) | `Neo.TransientError.Transaction.Outdated` (retryable) |
-| `Capacity` — the `--logical-graph-size-limit` cap (`capacity exceeded: used=… limit=…`), the per-allocation 256 MiB expression cap (ADR-0463, plain-language detail line), or the per-commit 64 MiB WAL payload cap (ADR-0494, plain-language detail line naming the record and the cap; inside an explicit transaction the refusal arrives with the statement that takes the transaction's redo over it, ADR-0604) | `Neo.ClientError.General.TransactionOutOfMemoryError` |
+| `Capacity` — the `--logical-graph-size-limit` cap (`capacity exceeded: used=… limit=… requested=… (raise --logical-graph-size-limit)`, ADR-0817), the per-allocation 256 MiB expression cap (ADR-0463, plain-language detail line), or the per-commit 64 MiB WAL payload cap (ADR-0494, plain-language detail line naming the record and the cap; inside an explicit transaction the refusal arrives with the statement that takes the transaction's redo over it, ADR-0604) | `Neo.ClientError.General.TransactionOutOfMemoryError` |
 | every other `Semantic` and `Execution` | `Neo.ClientError.Statement.SemanticError` |
 | `Internal`, `Storage`, `Io`, `Locked` | `Neo.DatabaseError.General.UnknownError`, message `internal error` |
 
@@ -574,8 +576,9 @@ retain their own error messages.
 | `--read-only` | off | Open an existing database without writing, checkpointing, or creating a missing store (ADR-0136). Reads succeed; writes fail with `database is read-only`. |
 | `--wal-dir <PATH>` | unset | Local WAL directory (ignored for `:memory:`) |
 | `--checkpoint-interval-secs <N>` | `300` (`RELATE_CHECKPOINT_INTERVAL_SECS`) | Seconds between timed checkpoints when the WAL has work (ADR-0041). `0` disables the timer. Persistent URIs only. |
-| `--logical-graph-size-limit <SIZE>` | unset (`RELATE_LOGICAL_GRAPH_SIZE_LIMIT`; `0` or omit is unlimited) | Live graph + index cap in logical bytes (ADR-0042). `SIZE` is an integer (bytes) or an integer plus `b`/`bytes`/`mb`/`mib`/`gb`/`gib` (case-insensitive; optional space). `mb`/`gb` are SI; `mib`/`gib` are IEC. A `RELATE_LOGICAL_GRAPH_SIZE_LIMIT` value that does not parse is rejected at startup the same way as a bad `--logical-graph-size-limit`. Growing writes are FAILURE `capacity exceeded: used=… limit=…` under `Neo.ClientError.General.TransactionOutOfMemoryError` (ADR-0307). |
-| `--load-csv-dir <PATH>` | denied (`RELATE_LOAD_CSV_DIR` fallback) | Allow local `LOAD CSV` only under this canonical directory; flag wins over environment. Regular files only; default per-file read cap is 8 MiB (ADR-0081). |
+| `--logical-graph-size-limit <SIZE>` | unset (`RELATE_LOGICAL_GRAPH_SIZE_LIMIT`; `0` or omit is unlimited) | Live graph + index cap in logical bytes (ADR-0042). `SIZE` is an integer (bytes) or an integer plus `b`/`bytes`/`mb`/`mib`/`gb`/`gib` (case-insensitive; optional space). `mb`/`gb` are SI; `mib`/`gib` are IEC. A `RELATE_LOGICAL_GRAPH_SIZE_LIMIT` value that does not parse is rejected at startup the same way as a bad `--logical-graph-size-limit`. Growing writes are FAILURE `capacity exceeded: used=… limit=… requested=… (raise --logical-graph-size-limit)` under `Neo.ClientError.General.TransactionOutOfMemoryError` (ADR-0307). |
+| `--load-csv-dir <PATH>` | denied (`RELATE_LOAD_CSV_DIR` fallback) | Allow local `LOAD CSV` only under this canonical directory; flag wins over environment. Regular files only (ADR-0081). |
+| `--load-csv-max-bytes <SIZE>` | `8 MiB` (`RELATE_LOAD_CSV_MAX_BYTES` fallback) | Per-file byte cap for a `LOAD CSV` source (ADR-0081): an integer (bytes) or a size with `mb`/`mib`/`gb`/`gib`, `1` through 64 MiB. An over-cap source is a Bolt FAILURE naming the configured cap and the raise-spellings; `0`, an over-ceiling value, and a bad SIZE are rejected at startup naming the flag. The flag wins over the environment; a decided flag never reads the variable. |
 | `--tls-cert <PATH>` | unset | PEM certificate chain to present to TLS clients (server cert + intermediates; requires `--tls-key`). |
 | `--tls-key <PATH>` | unset | PEM private key for `--tls-cert` (requires `--tls-cert`). |
 | `--tls-client-ca <PATH>` | unset | PEM CA bundle; when set, TLS clients must present a CA-signed certificate (mTLS; requires `--tls-cert` and `--tls-key`). |
@@ -617,9 +620,9 @@ results keep their string encodings (ADR-0272, CIP-246).
 | LocalTime | `0x74` | `[nanoseconds: Int]` — nanoseconds since midnight |
 | LocalDateTime | `0x64` | `[seconds: Int, nanoseconds: Int]` — epoch seconds of the wall clock read as UTC (floored), sub-second nanoseconds `0..=999_999_999` |
 | DateTime (legacy, 4.4 without the utc patch) | `0x46` | `[seconds: Int, nanoseconds: Int, tz_offset_seconds: Int]` — UTC epoch seconds plus the offset (the local wall clock), for a datetime whose zone is an offset (no zone, `Z`, `+01:00`, …) |
-| DateTimeZoneId (legacy, 4.4 without the utc patch) | `0x66` | `[seconds: Int, nanoseconds: Int, tz_id: String]` — UTC epoch seconds plus the offset, for a datetime whose zone is an IANA region |
+| DateTimeZoneId (legacy, 4.4 without the utc patch) | `0x66` | `[seconds: Int, nanoseconds: Int, tz_id: String]` — UTC epoch seconds plus the offset, for a datetime whose zone is a named zone id (an IANA region or a `UTC`/`GMT`-prefixed zone) |
 | DateTime (utc patch at 4.4, every 5.x connection) | `0x49` | `[seconds: Int, nanoseconds: Int, tz_offset_seconds: Int]` — UTC epoch seconds, offset zones |
-| DateTimeZoneId (utc patch at 4.4, every 5.x connection) | `0x69` | `[seconds: Int, nanoseconds: Int, tz_id: String]` — UTC epoch seconds, IANA regions |
+| DateTimeZoneId (utc patch at 4.4, every 5.x connection) | `0x69` | `[seconds: Int, nanoseconds: Int, tz_id: String]` — UTC epoch seconds, named zone ids |
 | Duration | `0x45` | `[months: Int, days: Int, seconds: Int, nanoseconds: Int]` — `seconds` = total nanoseconds `div_euclid` 10^9, `nanoseconds` = `rem_euclid` 10^9 |
 | Point2D | `0x58` | `[srid: Int, x: Float, y: Float]` — coordinates always Float (`13.0`, never `13`) |
 | Point3D | `0x59` | `[srid: Int, x: Float, y: Float, z: Float]` |
@@ -861,7 +864,8 @@ against a live server); a failing seed step stops the container. The
 startup banner echoes `uri`, the pass-through args, the config source,
 and the seed plan. Engine env vars (`RELATE_LOGICAL_GRAPH_SIZE_LIMIT`,
 `RELATE_DURABILITY_MODE`, `RELATE_CHECKPOINT_INTERVAL_SECS`,
-`RELATE_LOAD_CSV_DIR`) and `RELATE_AUTH` pass through untouched.
+`RELATE_LOAD_CSV_DIR`, `RELATE_LOAD_CSV_MAX_BYTES`) and `RELATE_AUTH` pass
+through untouched.
 
 ### TLS and plaintext policy
 
@@ -1336,7 +1340,7 @@ work is done** with FAILURE `Neo.ClientError.Statement.AccessMode`,
 message `Writing in read access mode not allowed. Attempted write to
 <db>`, and nothing is written. The
 gate keys on that mutation fact, never the result metadata's `type` (a
-read-only top-level `CALL { … }` classifies `w` as metadata but runs
+read-only top-level `CALL { … }` classifies `r` (ADR-0820) and runs
 unchanged under READ mode; a writing subquery body is refused; a
 store-registered procedure call runs — a registered procedure is a
 static row table). This is the guarantee official drivers rely on for
@@ -1471,7 +1475,10 @@ computed.
 
 Environment: `RELATE_LOAD_CSV_DIR` opts in when the flag is absent;
 without either setting local `LOAD CSV` is denied. The flag overrides the
-environment. Server-side LOAD CSV (`--load-csv-dir` and the env var) is
+environment. `RELATE_LOAD_CSV_MAX_BYTES` raises the per-file cap (a `SIZE`
+in bytes or mb/mib/gb/gib, `1` through 64 MiB, default 8 MiB) when the
+`--load-csv-max-bytes` flag is absent, the same fallback ladder.
+Server-side LOAD CSV (`--load-csv-dir` and the env var) is
 **library-level only** since ADR-0368 — no product binary exposes it; embed
 `relate_bolt::serve` to serve a store with a LOAD CSV root
 (see the [Bolt client example](examples/load_csv.md)).
@@ -1480,8 +1487,12 @@ and `RELATE_LOGICAL_GRAPH_SIZE_LIMIT` (`0` or absent means unlimited) are the ot
 database-open fallbacks. With the root configured, relative paths and local
 `file:///` paths must resolve to regular files within it; traversal, symlink
 escapes, other schemes and unavailable files return a generic Bolt FAILURE
-`LOAD CSV file unavailable`, and a file over 8,388,608 bytes returns
-`LOAD CSV file exceeds byte limit`. An `http`/`https` source returns
+`LOAD CSV file unavailable`, and a file over the per-file cap returns
+`LOAD CSV file exceeds byte limit: the per-file cap is <cap>; split the
+file, raise it with --load-csv-max-bytes or RELATE_LOAD_CSV_MAX_BYTES (up
+to 64 MiB), or build a new store with relate import` — the configured cap
+named, exact (`8 MiB (8388608 bytes)` at the default). An `http`/`https`
+source returns
 `LOAD CSV remote sources are not enabled`: the server never fetches on a
 client's behalf (ADR-0723). No path or OS error is included.
 Sources are memoized per statement.

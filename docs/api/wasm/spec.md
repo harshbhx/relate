@@ -45,13 +45,18 @@ Constraints (ADR-0085, ADR-0145):
 - **Single-threaded.** No background checkpoint timer. `:memory:` calls
   may run on the page thread. OPFS calls run in a dedicated worker.
 
-## No statement timeout (ADR-0692)
+## Statement deadline (ADR-0692, ADR-0815)
 
-The browser build has no timer thread, so the engine's statement deadline
-(`Connection::set_statement_timeout`, the `--timeout` / `tx_timeout` /
-`maxExecutionTime` family on the other surfaces) never fires there and the
-package exposes no timeout option. A host that must bound a statement runs
-the engine in a Web Worker and terminates the worker.
+The browser build has no timer thread, so the engine's timer-driven
+statement deadline (`Connection::set_statement_timeout`, the `--timeout` /
+`tx_timeout` / `maxExecutionTime` family on the other surfaces) cannot fire
+on its own. The package instead polls a clock: `setStatementTimeout(ms)`
+bounds each following statement, and the executor checks the deadline as
+it works. A statement past its budget ends with the `TimedOut` error and
+the database stays usable, so a console's Stop control does not have to
+terminate the worker. The check is cooperative: a statement ends at its
+next poll, not mid-instruction. Cancellation from outside the thread (a
+shared-memory flag) is not part of this surface yet.
 
 ## Build
 
@@ -113,6 +118,7 @@ const result = JSON.parse(wireJson);
 // result.notifications: Array<Record<string, unknown>> // ADR-0363; [] on a plain run
 // result.elapsed_ms: number                // engine-reported statement ms (ADR-0221)
 // result.error: string | null              // null on success
+// (classify's envelope adds result.queryType: "r" | "w" | "rw" | "s" — ADR-0773)
 ```
 
 `new RelateDb(readOnly?, preview?, options?)` — opens `:memory:` and takes one
@@ -163,7 +169,7 @@ the worker skips Rust destructors. A second agent that still holds the
 catalog handle fails with `storage locked: opfs://<name>`. An exhausted
 slot pool throws a storage error. Any other `uri` throws.
 
-`execute(query: string, paramsJson: string | null): string` — runs one
+`execute(query: string, paramsJson: string | null, options?: { readOnly?: boolean }): string` — runs one
 Cypher statement and returns the `relate_model::wire` JSON
 envelope as a string (same envelope as every other Relate
 surface); it is `relate::execute_wire`, the statement step of
@@ -179,10 +185,54 @@ is the wasm target default), which JS observes as a
 must be replaced (a new worker, or a page reload). Test for it with
 `isWasmTrap` below.
 
+`options` (ADR-0816) is `undefined`, `null`, or an object with one key,
+`readOnly` (boolean). `{ readOnly: true }` runs **this statement** under
+the engine's read access mode (ADR-0742) on a writable handle: a statement
+that would change the graph or the catalog (a data or schema clause, a
+writing `CALL { … }` body, a writes-flagged built-in procedure — however
+the statement was built, parameters included) is refused before any work
+is done, as an `error` in the envelope (`AccessMode: Writing in read access
+mode not allowed. Attempted write to neo4j`) with empty `stats` and no
+rows, and the data is untouched. Reads run, a read-only `CALL { … }`
+included. The handle's previous access mode is back afterwards whatever
+the outcome. Inside an explicit transaction a refusal fails the
+transaction like any statement error (`transaction failed; rollback
+required`, ADR-0028): `rollback()` before the next statement. `readOnly: false` or absence leaves the handle as
+it is; the option narrows a call and never widens a handle opened read-only.
+The key set is closed: an unknown key or a wrong type is an `error`
+envelope and the statement does not run. It is `relate::execute_wire_with_options`.
+Scope is `execute`; `executeScript` and `classify` take no options.
+
 `reset(): void` — drops the current database and connection. An
 in-memory handle opens a fresh `:memory:` database. An OPFS handle
 wipes that `opfs://` name and reopens it, so a later reload stays
-empty. Throws on open or wipe failure.
+empty. An open transaction is discarded with the connection (connection
+drop is the implicit rollback, ADR-0028 §5). Throws on open or wipe
+failure.
+
+`setStatementTimeout(ms: number | undefined): void` — bounds each following
+statement on this handle to `ms` milliseconds (ADR-0815); `0` or
+`undefined` clears the bound, the default. A statement past the budget
+returns the wire envelope's `error` with the `query timed out after …`
+text and the `TimedOut` code of ADR-0692; an open transaction fails as it
+does after any cancelled statement. Throws on a negative, NaN or unrepresentable
+`ms`. The deadline is polled, and the clock is read once every 256 polls,
+so a statement can overrun by the time those polls take.
+
+`classify(query: string, paramsJson: string | null): string` — classifies
+one Cypher statement **without executing it** (ADR-0773) and returns its
+wire envelope as a string; it is `relate::classify_wire`. The envelope is
+`execute`'s shape — no columns or rows, the structured `plan` and the
+plan-time `notifications` populated — plus one key only classification
+carries: `queryType`, the plan-derived type (`"r"` / `"w"` / `"rw"` /
+`"s"`). The statement is classified **as sent**: no `EXPLAIN` keyword is
+wrapped around the caller's text, so a syntax error's `error` echoes the
+caller's own statement with the caret at the caller's own column, the same
+text `execute` reports for it. `paramsJson` decodes exactly as
+`execute`'s, so the plan is the run's. Nothing executes under any
+preamble: `classify("PROFILE CREATE (n)", null)` answers `"w"` and leaves
+the graph untouched. The envelope renders through `renderResult` like any
+other (`renderResult` reads no `queryType`).
 
 `executeScript(script: string, paramsJson: string | null): string[]` —
 runs a script of one or more statements (ADR-0131) and returns one wire
@@ -192,8 +242,10 @@ the CLI shell and the TCK runner use, so a `;` inside a `'…'`/`"…"`
 string, a `` `…` `` identifier, or a `//` / `/* */` comment is not a
 terminator, and comment-only pieces are skipped. Every statement gets the
 same `paramsJson`. The run stops after the first envelope whose `error`
-is not null; each statement auto-commits, so the ones before it stay
-applied. A blank or comment-only script returns `[]`; parameters that do
+is not null; outside a transaction each statement auto-commits, so the
+ones before it stay applied, while inside an open `begin()` the
+statements run in that transaction and nothing is durable until its
+`commit()`. A blank or comment-only script returns `[]`; parameters that do
 not decode return one error envelope and run nothing. A CLI dot-command
 line (`.begin`) is a statement of its own and fails as a syntax error.
 
@@ -201,6 +253,43 @@ line (`.begin`) is a statement of its own and fails as a syntax error.
 const envelopes = db.executeScript("CREATE (:A); CREATE (:B)", null).map((e) => JSON.parse(e));
 const last = envelopes[envelopes.length - 1];
 if (last.error) throw new Error(last.error);
+```
+
+`begin(): void` — start an explicit transaction (ADR-0028, ADR-0775) on
+the handle's one connection. Every `execute` / `executeScript` statement
+until the transaction ends runs inside it: reads see the pinned snapshot
+plus the transaction's own writes, per-statement stats are unchanged,
+and nothing is durable until `commit`. `BEGIN` / `COMMIT` / `ROLLBACK`
+as Cypher are parse errors (ADR-0028 §8) — the methods are the surface,
+the same trio the Python package and the C ABI expose. Throws `already
+in a transaction` on a nested `begin`; a read-only handle's first write
+fails closed with the engine's read-only refusal.
+
+`commit(): string | undefined` — durably commit the transaction and
+return its bookmark (ADR-0502 §7): the engine's commit sequence spelled
+`relate:<n>` (ADR-0310), monotonically increasing across every
+connection and surface of the store — compare the parsed `n`, not the
+strings — or `undefined` when the transaction committed nothing (no
+write ran, or every write was a no-op): no bookmark is fabricated for a
+commit that crossed no WAL boundary. Throws `no transaction` when none
+is open, and `transaction failed; rollback required` when a statement
+error failed the transaction — only `rollback()` (or `reset()`) clears
+that state. On an OPFS handle this is the Full-durability WAL commit.
+
+`rollback(): void` — discard the transaction's writes; nothing is
+appended to the WAL. Throws `no transaction` when none is open.
+Connection drop — including `reset()` — is the implicit rollback
+(ADR-0028 §5): an open transaction is never checkpointed, and a page
+that simply closes discards it.
+
+```js
+db.begin();
+db.execute("MATCH (i:I) SET i.closed = true", null);
+const seen = JSON.parse(db.execute("MATCH (i:I) RETURN i.closed AS closed", null));
+// seen.rows: [{ closed: true }] — the transaction's own write is visible
+db.rollback();
+const after = JSON.parse(db.execute("MATCH (i:I) RETURN i.closed AS closed", null));
+// after.rows: [{ closed: false }] — the rollback discarded it
 ```
 
 `renderResult(envelopes: string[]): string` — a free function
@@ -257,9 +346,13 @@ cookbook pages use it.
 ## Examples
 
 Runnable examples live in [`examples/`](examples/): `return_one.js`
-(one round-trip), `execute_script.js` (a multi-statement script and a
-failing one), `render_result.js` (a recording), `is_wasm_trap.js`
-(trap classification, per-engine wording), `open_options.js` (engine knobs),
+(one round-trip), `classify.js` (classification without execution,
+ADR-0773), `execute_script.js` (a multi-statement script and a
+failing one), `transactions.js` (begin, the in-transaction read,
+rollback, and a committed bookmark, ADR-0775), `statement_timeout.js` (a deadline ending a
+long statement, ADR-0815), `render_result.js`
+(a recording), `is_wasm_trap.js`
+(trap classification, per-engine wording), `open_options.js` (engine knobs), `read_only_call.js` (one statement read-only on a writable handle, ADR-0816),
 and `parse_envelope.js` (exact 64-bit integers). CI runs them against
 the release bundle (the `wasm` job):
 

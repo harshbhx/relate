@@ -41,11 +41,12 @@ fn cancelled_kernel_run(
     let Clause::Match { patterns, .. } = &clauses[0] else {
         panic!("the test statement opens on a MATCH");
     };
-    let contract = matcher::compile(
+    let contract = matcher::compile_in_scope(
         patterns,
         MatchMode::DifferentRelationships,
         &Row::new(),
         &[],
+        crate::eval::ValueScope::none(),
     )
     .expect("the shape is a kernel contract");
     assert_eq!(
@@ -160,6 +161,7 @@ fn the_hash_join_observes_a_cancel_inside_its_pairing_loop() {
             false,
             MatchMode::DifferentRelationships,
             patterns,
+            None,
             None,
             None,
             None,

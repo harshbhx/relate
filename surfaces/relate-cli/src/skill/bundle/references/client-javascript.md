@@ -40,7 +40,7 @@ const result = conn.query("RETURN 1 AS n");
 // result.plan: object | null — the relate.plan/v1 document (ADR-0381)
 // a seek-started MATCH nests display-only fused children (ADR-0622) — ordinary `children` entries; the wire plan marks them with `FusedInto`; this document adds `fused_into`/`fused_metrics` (null on a real operator)
 // a PROFILE operator's `actual.memo` — {probes, hits, inserts, refused, bytes, disabled_count[, kinds on the root]} — exists only when an expression memo was probed (ADR-0654); `bytes` is not part of `memory_bytes`
-// a vector SEARCH's scan operator carries `actual.vector_scan` — {matrix, value_scan}, which path served it (ADR-0705; `value_scan: 1` = the matrix declined); `actual.expand_into` and `actual.hash_join` appear the same way, only when that operator ran
+// a vector SEARCH's scan operator carries `actual.vector_scan` — {value_scan, companion}, which path served it (ADR-0424; `value_scan: 1` = the companion declined to the exact sweep); `actual.expand_into` and `actual.hash_join` appear the same way, only when that operator ran
 // result.notifications: object[] — engine-native query notifications
 //                            (ADR-0363); [] on a plain run, populated by
 //                            EXPLAIN and PROFILE (PROFILE adds the
@@ -74,6 +74,10 @@ shared (acyclic) reference binds at each place it appears.
 
 ## Gotchas
 
+- **`{ readOnly: true }` beside a writer needs a directory store** — a `.rl`
+  bundle admits one process at a time, so the read-only open throws
+  `RelateError` (`kind: "StorageError"`, message `storage locked: <path>`)
+  until the writer closes.
 - A result map key containing an interior NUL is refused with an error (the C ABI looks keys up NUL-terminated); string values keep their NULs.
 - **Native library resolution** — the platform optional-dependency
   (`@relate/<platform>-<arch>`) is the normal path;
@@ -113,6 +117,13 @@ shared (acyclic) reference binds at each place it appears.
   any sync call (`query`, `begin`, `commit`, `rollback`, `setNamespace`)
   while an async query is in flight on the same connection refuses with
   `SyncRefusalError`.
+- **Classification without execution (ADR-0773)** —
+  `conn.classify(cypher, params?)` (tag form and `classifyAsync` too)
+  plans the statement **as sent** and never executes it: the resolved
+  `Result` carries `queryType`, `plan` and `notifications`, no rows.
+  `classify("PROFILE CREATE (n)")` answers `"w"` and creates nothing; a
+  syntax error throws the same text `query` reports (no `EXPLAIN`
+  prefix). Same refusal contract as `query`/`queryAsync`.
 - **Result ergonomics (ADR-0216)** — rows are column-keyed objects;
   `result.stats` carries the 11 mutation counters (snake_case, zeros
   included; Neo4j's counting: labels per node, every property write); `single()` throws `ResultNotSingleError` on zero or >1 rows;

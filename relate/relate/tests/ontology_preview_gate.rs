@@ -193,7 +193,7 @@ fn list_capabilities_omits_the_ontology_row() {
     let (_db, mut conn) = open_closed();
     for cypher in [
         "CALL dbms.listCapabilities() YIELD name WHERE name STARTS WITH 'ontology.' RETURN name",
-        "CALL dbms.listCapabilities() YIELD name WHERE name = 'ontology.supported.version' \
+        "CALL dbms.listCapabilities() YIELD name WHERE name = 'ontology.supported_version' \
          RETURN name",
     ] {
         let result = conn.query(cypher).unwrap();
@@ -203,7 +203,7 @@ fn list_capabilities_omits_the_ontology_row() {
     let result = conn
         .query(
             "RETURN EXISTS { CALL dbms.listCapabilities() YIELD name \
-             WHERE name = 'ontology.supported.version' RETURN name } AS e",
+             WHERE name = 'ontology.supported_version' RETURN name } AS e",
         )
         .unwrap();
     assert_eq!(result.rows, vec![vec![Value::Bool(false)]]);
@@ -226,9 +226,9 @@ fn list_capabilities_omits_the_ontology_row() {
 
 /// ADR-0593: the namespace is invisible while the opt-in is off — the
 /// listing omits the row in every composed form, the named forms find
-/// nothing (exactly as for an unknown name), and an expression subquery
-/// sees the same filtered catalog. The flag-off default listing is CE's
-/// exact two rows.
+/// nothing (exactly as for an unknown name). The flag-off default listing
+/// is CE's exact two rows. (An expression subquery over the listing is the
+/// composed 51N28 off `system`, ADR-0590, so it reads no catalog at all.)
 #[test]
 fn show_databases_omits_system_ontologies_in_every_composed_form() {
     let (_db, mut conn) = open_closed();
@@ -246,10 +246,6 @@ fn show_databases_omits_system_ontologies_in_every_composed_form() {
         .query("SHOW DATABASES YIELD name WHERE name = 'system_ontologies' RETURN name")
         .unwrap();
     assert!(result.rows.is_empty());
-    let result = conn
-        .query("RETURN EXISTS { SHOW DATABASES YIELD name WHERE name = 'system_ontologies' } AS e")
-        .unwrap();
-    assert_eq!(result.rows, vec![vec![Value::Bool(false)]]);
 }
 
 /// ADR-0593: every `USE` route to the hidden namespace fails with the

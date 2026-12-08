@@ -13,6 +13,8 @@
 mod distinct_fold;
 mod exists;
 
+pub(crate) use exists::has_batch_exists_conjunct;
+
 use std::collections::{HashMap, VecDeque};
 use std::mem::size_of;
 use std::ops::ControlFlow;
@@ -34,7 +36,7 @@ use super::nfa::Pool;
 
 pub(crate) use distinct_fold::try_fold_ms_bfs_distinct;
 pub(crate) use exists::{
-    prepare_batch_exists, try_filter_rows_exists_batch, try_match_exists_batch,
+    prepare_batch_exists, try_filter_rows_exists_batch, try_match_exists_batch, BatchExistsOutcome,
 };
 
 /// Concurrent source lanes carried in one `u64` bitmask word.
@@ -70,6 +72,14 @@ pub(crate) fn take_ms_bfs_engagements() -> u32 {
 #[cfg(test)]
 fn ms_bfs_disabled() -> bool {
     MS_BFS_DISABLED.with(std::cell::Cell::get)
+}
+
+/// Whether MS-BFS is stood down by a test hook.
+pub(crate) fn ms_bfs_stood_down() -> bool {
+    #[cfg(test)]
+    return ms_bfs_disabled();
+    #[cfg(not(test))]
+    false
 }
 
 #[cfg(test)]
@@ -131,12 +141,15 @@ pub(crate) struct MsBfsWorkspace {
 }
 
 impl MsBfsWorkspace {
+    /// Byte footprint charged for one workspace of `span` node-id slots.
+    pub(crate) fn estimated_bytes(span: usize) -> u64 {
+        u64::try_from(span).map_or(u64::MAX, |n| n.saturating_mul(BYTES_PER_ID))
+    }
+
     /// Allocate a charged workspace sized to `graph.node_id_bound()`.
     pub(crate) fn new(graph: &ExecGraph<'_>) -> Result<Self> {
         let span = slot_of(graph.node_id_bound())?;
-        let charge = WorkspaceCharge::retain_with(|| {
-            u64::try_from(span).map_or(u64::MAX, |n| n.saturating_mul(BYTES_PER_ID))
-        })?;
+        let charge = WorkspaceCharge::retain_with(|| Self::estimated_bytes(span))?;
         Ok(Self {
             _charge: charge,
             span,

@@ -8,10 +8,12 @@
 //! `lower.rs` (which emits the display spelling), the planner, and the
 //! executor's aggregation machinery / `SHOW FUNCTIONS` catalog.
 
-pub use relate_ir::{AGGREGATES, SINGLE_INPUT_AGGREGATES};
+pub use relate_ir::{
+    classify_aggregate, AggregateArity, AggregateKind, AGGREGATES, SINGLE_INPUT_AGGREGATES,
+};
 
 use crate::ast::tree::{expr_contains, SubqueryDescent};
-use relate_parser::{Expr, GroupBySpec, ReturnItem};
+use relate_parser::{Expr, ExprKind, FunctionCallExpr, GroupBySpec, ReturnItem};
 
 mod alias;
 
@@ -21,7 +23,23 @@ pub use alias::{aggregate_aliases, canonical_agg_name, FunctionAlias};
 /// True when `name` (any casing, any accepted spelling) is an aggregate
 /// function.
 pub fn is_aggregate_name(name: &str) -> bool {
-    AGGREGATES.contains(&canonical_agg_name(&name.to_lowercase()))
+    aggregate_kind(name).is_some()
+}
+
+/// The kind of an aggregate name in any accepted spelling (alias and
+/// case): the one canonicalization every aggregate question starts with,
+/// then the IR contracts' typed classification — so a consumer that
+/// needs the aggregate's class, not just membership, never re-spells
+/// the alias table.
+pub fn aggregate_kind(name: &str) -> Option<AggregateKind> {
+    classify_aggregate(canonical_agg_name(&name.to_lowercase()))
+}
+
+/// The canonical collect test, alias-aware (`collect_list` included): one
+/// predicate beside [`is_aggregate_name`] so the spelling never drifts —
+/// the typed classification's Collect member, stated once.
+pub(crate) fn is_collect_aggregate(name: &str) -> bool {
+    aggregate_kind(name) == Some(AggregateKind::Collect)
 }
 
 /// Whether an expression contains an aggregation function call, through the
@@ -46,6 +64,26 @@ pub(crate) fn contains_aggregation_anywhere(expr: &Expr) -> bool {
     contains_where(expr, Reach::Full, is_aggregation_node)
 }
 
+/// Whether an expression contains, anywhere in its own scope (the
+/// [`Reach::Full`] traversal), an aggregating call whose argument count
+/// its kind's arity contract refuses — the call's own arity rejection is
+/// the reference's first answer, ahead of any operand typing around it.
+pub(crate) fn contains_misshapen_aggregate(expr: &Expr) -> bool {
+    contains_where(expr, Reach::Full, |node| match &node.kind {
+        ExprKind::FunctionCall(call) => misshapen_aggregate(call).is_some(),
+        _ => false,
+    })
+}
+
+/// The kind of an aggregating call whose argument count its kind's arity
+/// contract refuses, `None` for a well-formed aggregate or any other
+/// call — the one statement of the arity-refusal predicate.
+pub(crate) fn misshapen_aggregate(call: &FunctionCallExpr) -> Option<AggregateKind> {
+    call.name
+        .with_str(aggregate_kind)
+        .filter(|kind| call.args.len() != kind.arity().required())
+}
+
 /// Whether an expression contains an aggregation function call other than
 /// `collect()`/`collect_list()`, through the same reach as
 /// [`contains_aggregation`].
@@ -58,7 +96,7 @@ pub(crate) fn contains_aggregation_anywhere(expr: &Expr) -> bool {
 pub(crate) fn contains_non_collect_aggregation(expr: &Expr) -> bool {
     contains_where(expr, Reach::Historical, |node| {
         is_aggregation_node(node)
-            && !matches!(node, Expr::FunctionCall(fc) if fc.name.with_str(is_collect_aggregate))
+            && !matches!(&node.kind, ExprKind::FunctionCall(fc) if fc.name.with_str(is_collect_aggregate))
     })
 }
 
@@ -79,7 +117,7 @@ pub(crate) fn contains_non_collect_aggregation(expr: &Expr) -> bool {
 pub(crate) fn contains_unbounded_aggregate(expr: &Expr) -> bool {
     contains_where(expr, Reach::Full, |node| {
         is_aggregation_node(node)
-            && matches!(node, Expr::FunctionCall(fc) if fc.name.with_str(is_collect_aggregate))
+            && matches!(&node.kind, ExprKind::FunctionCall(fc) if fc.name.with_str(is_collect_aggregate))
     })
 }
 
@@ -90,7 +128,7 @@ pub(crate) fn contains_unbounded_aggregate(expr: &Expr) -> bool {
 /// of its own, so it does not count.
 pub(crate) fn contains_pattern_comprehension(expr: &Expr) -> bool {
     contains_where(expr, Reach::Full, |node| {
-        matches!(node, Expr::PatternComprehension(_))
+        matches!(&node.kind, ExprKind::PatternComprehension(_))
     })
 }
 
@@ -101,12 +139,6 @@ pub(crate) fn contains_pattern_comprehension(expr: &Expr) -> bool {
 /// ORDER BY mode first, so this copy never sees it (ADR-0453).
 pub(crate) fn projection_aggregates(items: &[ReturnItem], group_by: Option<&GroupBySpec>) -> bool {
     items.iter().any(|item| contains_aggregation(&item.expr)) || group_by.is_some()
-}
-
-/// The canonical collect test, alias-aware (`collect_list` included): one
-/// predicate beside [`is_aggregate_name`] so the spelling never drifts.
-fn is_collect_aggregate(name: &str) -> bool {
-    canonical_agg_name(&name.to_lowercase()) == "collect"
 }
 
 /// Which child-descent a find-in-expression walk takes.
@@ -137,23 +169,23 @@ fn contains_where(expr: &Expr, reach: Reach, admit: impl Fn(&Expr) -> bool) -> b
 /// aggregate function call). The aggregation predicates differ only in
 /// reach, never in this node test.
 fn is_aggregation_node(node: &Expr) -> bool {
-    matches!(node, Expr::CountStar)
-        || matches!(node, Expr::FunctionCall(fc) if fc.name.with_str(is_aggregate_name))
+    matches!(&node.kind, ExprKind::CountStar)
+        || matches!(&node.kind, ExprKind::FunctionCall(fc) if fc.name.with_str(is_aggregate_name))
 }
 
 /// The historical child-descent filter: the reach the aggregation predicates
 /// have always had (see [`Reach::Historical`]).
 fn historical_enter_child(parent: &Expr, child: &Expr) -> bool {
-    match parent {
-        Expr::Property(p) => std::ptr::eq(child, &p.expr),
-        Expr::Subscript(s) => std::ptr::eq(child, &s.expr),
-        Expr::FunctionCall(_)
-        | Expr::Binary(_)
-        | Expr::Unary(_)
-        | Expr::Paren(_)
-        | Expr::Comparison(_) => true,
+    match &parent.kind {
+        ExprKind::Property(p) => std::ptr::eq(child, &p.expr),
+        ExprKind::Subscript(s) => std::ptr::eq(child, &s.expr),
+        ExprKind::FunctionCall(_)
+        | ExprKind::Binary(_)
+        | ExprKind::Unary(_)
+        | ExprKind::Paren(_)
+        | ExprKind::Comparison(_) => true,
         // CIP-261: embeds are full expressions and must be walked.
-        Expr::StringInterp(_) => true,
+        ExprKind::StringInterp(_) => true,
         _ => false,
     }
 }

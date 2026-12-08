@@ -23,18 +23,21 @@ use crate::pattern_walk::{bind_node_stub, bind_rel_stub, rel_variable_row_bound}
 use crate::row::Row;
 
 use super::agg_fold::{
-    finish_folded_rows, fold_return, note_path_binding, note_path_bindings, project_ranked_row,
-    FoldedReturn, Rank,
+    finish_folded_rows, fold_agg_projection, note_path_binding, note_path_bindings,
+    project_ranked_row, FoldedReturn, Rank,
 };
-use super::degree_count::{self, AggGroupMode, DegreeAggTarget, DegreeCountOutcome};
+use super::degree_count::{AggGroupMode, DegreeAggTarget, MorselAggDegreePlan};
 use super::kernels::matcher::{self, Chain};
 use super::kernels::scan_segment;
 use super::match_folds::FoldCtx;
+use super::morsel_agg_single_node::{
+    boxed_distinct_seat_bytes, finish_single_node, land_single_node,
+};
 use super::morsel_agg_types::{classify_agg, classify_key, AggAccum, AggSpec, KeySpec};
 use super::morsel_pipeline::{MorselChunk, MorselSink, PipelineRunner};
 use super::pushdown::{flatten_and_owned, match_scope, Residual};
 
-enum SinkStorage {
+pub(super) enum SinkStorage {
     Ungrouped {
         accs: Vec<AggAccum>,
     },
@@ -76,22 +79,38 @@ fn single_node_key_slot(key_specs: &[KeySpec], agg_specs: &[AggSpec]) -> Option<
     }
 }
 
-struct AggregateSink<'a> {
-    graph: &'a ExecGraph<'a>,
+pub(super) struct AggregateSink<'a> {
+    pub(super) graph: &'a ExecGraph<'a>,
     chain: &'a Chain<'a>,
     params: &'a BTreeMap<String, Value>,
-    key_specs: Vec<KeySpec>,
-    agg_specs: Vec<AggSpec>,
-    storage: SinkStorage,
+    pub(super) key_specs: Vec<KeySpec>,
+    pub(super) agg_specs: Vec<AggSpec>,
+    pub(super) storage: SinkStorage,
     bound_nodes: Vec<Option<NodeId>>,
     scratch_keys: Vec<Vec<Option<Value>>>,
     scratch_aggs: Vec<Vec<Option<Value>>>,
+    pub(super) scratch_bytes: u64,
     _charge: WorkspaceCharge,
-    group_retained: RetainedTotal,
+    pub(super) group_retained: RetainedTotal,
+    pub(super) group_charge: WorkspaceCharge,
+}
+
+/// Sync a dynamic [`WorkspaceCharge`] with its [`RetainedTotal`] only when the
+/// retained byte total has changed.
+#[inline]
+pub(super) fn sync_group_charge(
+    retained: &RetainedTotal,
+    charge: &mut WorkspaceCharge,
+) -> Result<()> {
+    let total = retained.total();
+    if total != charge.bytes() {
+        charge.resize_with(|| total)?;
+    }
+    Ok(())
 }
 
 impl<'a> AggregateSink<'a> {
-    fn new(
+    pub(super) fn new(
         graph: &'a ExecGraph<'a>,
         chain: &'a Chain<'a>,
         params: &'a BTreeMap<String, Value>,
@@ -109,6 +128,10 @@ impl<'a> AggregateSink<'a> {
                 0,
                 SeatShape::of::<AggAccum>(agg_specs.len()),
             )?;
+            let extra = boxed_distinct_seat_bytes(&agg_specs);
+            if extra > 0 {
+                group_retained.add_bytes(graph, extra)?;
+            }
             SinkStorage::Ungrouped {
                 accs: agg_specs.iter().map(AggAccum::new).collect(),
             }
@@ -157,6 +180,7 @@ impl<'a> AggregateSink<'a> {
         }
 
         let _charge = WorkspaceCharge::retain(buf_bytes)?;
+        let group_charge = WorkspaceCharge::retain_with(|| group_retained.total())?;
 
         Ok(Self {
             graph,
@@ -168,12 +192,39 @@ impl<'a> AggregateSink<'a> {
             bound_nodes: vec![None; nslots],
             scratch_keys,
             scratch_aggs,
+            scratch_bytes: buf_bytes,
             _charge,
             group_retained,
+            group_charge,
         })
     }
 
-    fn set_bound_nodes(&mut self, bound: Vec<Option<NodeId>>) {
+    #[inline]
+    fn sync_group_charge(&mut self) -> Result<()> {
+        sync_group_charge(&self.group_retained, &mut self.group_charge)
+    }
+
+    /// Release all owned storage and workspace charges held by this sink
+    /// (freeing heap buffers before releasing their charges), returning its
+    /// key/aggregate specs so a clean replacement can be constructed without
+    /// transient 2x peak charges.
+    fn into_specs_and_drop(self) -> (Vec<KeySpec>, Vec<AggSpec>) {
+        let Self {
+            key_specs,
+            agg_specs,
+            storage,
+            scratch_keys,
+            scratch_aggs,
+            group_charge,
+            _charge,
+            ..
+        } = self;
+        drop((storage, scratch_keys, scratch_aggs));
+        drop((group_charge, _charge));
+        (key_specs, agg_specs)
+    }
+
+    pub(super) fn set_bound_nodes(&mut self, bound: Vec<Option<NodeId>>) {
         self.bound_nodes = bound;
     }
 
@@ -200,7 +251,7 @@ impl<'a> AggregateSink<'a> {
         for acc in accs {
             acc.add_count(delta)?;
         }
-        Ok(())
+        self.sync_group_charge()
     }
 
     fn record_chunk_count(&mut self, chunk: &MorselChunk, r: usize, count: u64) -> Result<()> {
@@ -236,7 +287,7 @@ impl<'a> AggregateSink<'a> {
         for acc in accs {
             acc.add_count(delta)?;
         }
-        Ok(())
+        self.sync_group_charge()
     }
 
     fn fetch_key_batches(&mut self, chunk: &MorselChunk) {
@@ -305,31 +356,6 @@ impl DegreeAggTarget for AggregateSink<'_> {
     }
 }
 
-fn land_single_node<'g>(
-    graph: &ExecGraph<'_>,
-    agg_specs: &[AggSpec],
-    groups: &'g mut IdMap<NodeId, Vec<AggAccum>>,
-    node_order: &mut Vec<NodeId>,
-    retained: &mut RetainedTotal,
-    node: NodeId,
-) -> Result<&'g mut [AggAccum]> {
-    if !groups.contains_key(&node) {
-        let key = [GroupKey::new(&Value::Int(node))];
-        retained.add_group_landing(
-            graph,
-            groups.len(),
-            &key,
-            1,
-            SeatShape::of::<AggAccum>(agg_specs.len()),
-        )?;
-        node_order.push(node);
-    }
-    Ok(groups
-        .entry(node)
-        .or_insert_with(|| agg_specs.iter().map(AggAccum::new).collect())
-        .as_mut_slice())
-}
-
 #[allow(clippy::too_many_arguments)]
 fn land_general<'g>(
     graph: &ExecGraph<'_>,
@@ -359,6 +385,10 @@ fn land_general<'g>(
             vals.len(),
             SeatShape::of::<AggAccum>(agg_specs.len()),
         )?;
+        let extra = boxed_distinct_seat_bytes(agg_specs);
+        if extra > 0 {
+            retained.add_bytes(graph, extra)?;
+        }
     }
     let entry = match groups.entry(group_keys) {
         Entry::Occupied(entry) => entry.into_mut(),
@@ -499,6 +529,7 @@ impl MorselSink for AggregateSink<'_> {
                 )?,
             };
             feed_aggs(&feed_ctx, chunk, r, accs, &mut self.group_retained)?;
+            sync_group_charge(&self.group_retained, &mut self.group_charge)?;
         }
         Ok(())
     }
@@ -556,7 +587,7 @@ pub(crate) fn try_fold_morsel_agg(ctx: &FoldCtx<'_>) -> Result<Option<FoldedRetu
         return Ok(None);
     }
 
-    let Some(output) = fold_return(suffix, params) else {
+    let Some(output) = fold_agg_projection(suffix, params) else {
         return Ok(None);
     };
 
@@ -568,8 +599,21 @@ pub(crate) fn try_fold_morsel_agg(ctx: &FoldCtx<'_>) -> Result<Option<FoldedRetu
         return Ok(None);
     }
 
-    if patterns.iter().any(|p| p.rels.iter().any(|r| r.var_length)) {
-        return Ok(None);
+    if patterns.iter().any(|p| {
+        p.rels.iter().any(|r| r.var_length)
+            || p.elements
+                .iter()
+                .any(|e| matches!(e, relate_ir::PatternElement::Quantified(_)))
+    }) {
+        return super::gpm::try_fold_gpm_parallel_count(
+            graph,
+            rows,
+            patterns,
+            where_clause,
+            ctx.match_mode,
+            &output,
+            params,
+        );
     }
 
     let (hop_count, is_comma) = match patterns.len() {
@@ -611,7 +655,12 @@ pub(crate) fn try_fold_morsel_agg(ctx: &FoldCtx<'_>) -> Result<Option<FoldedRetu
     };
 
     let conjuncts = where_clause.map(flatten_and_owned).unwrap_or_default();
-    let Some(chain) = matcher::compile_chain(&path, &conjuncts) else {
+    if hop_count == 0 {
+        return super::morsel_agg_zero_hop::try_fold_zero_hop(
+            graph, rows, &path, &conjuncts, &output, params,
+        );
+    }
+    let Some(chain) = matcher::compile_chain_in_scope(&path, &conjuncts, ctx.value_scope) else {
         return Ok(None);
     };
 
@@ -652,43 +701,66 @@ pub(crate) fn try_fold_morsel_agg(ctx: &FoldCtx<'_>) -> Result<Option<FoldedRetu
         return Ok(Some(finish_folded_rows(graph, &output, out)?));
     }
 
-    let exec_ctx = ExecCtx::new(graph, params);
+    let exec_ctx = ExecCtx::new(graph, params).with_value_scope(ctx.value_scope);
 
-    let mut answered = false;
-    if rows.len() == 1 && sink.agg_specs.iter().all(AggSpec::is_pure_count) {
-        if let Some(bound_nodes) = extract_bound_nodes(&chain, &rows[0], nslots) {
+    if let [row] = rows {
+        if let Some(bound_nodes) = extract_bound_nodes(&chain, row, nslots) {
             let compiled_slice = std::slice::from_ref(&path);
             let residual = Residual {
                 conjuncts: &conjuncts,
-                scope: &match_scope(graph, &rows[0], compiled_slice),
+                scope: &match_scope(graph, row, compiled_slice),
             };
-            match degree_count::try_run_morsel_agg_degree_count(
-                exec_ctx,
-                &chain,
-                &residual,
-                &bound_nodes,
-                &mut sink,
-            )? {
-                DegreeCountOutcome::Done => answered = true,
-                DegreeCountOutcome::Declined => {}
-                DegreeCountOutcome::Invalidated => {
-                    // Drop the old sink's WorkspaceCharge and group_retained
-                    // before constructing the replacement to avoid transient 2x
-                    // peak memory charges under tight budgets.
-                    let AggregateSink {
-                        key_specs,
-                        agg_specs,
-                        ..
-                    } = sink;
+            let can_parallel = sink.agg_specs.iter().all(AggSpec::is_parallel_mergeable);
+            let degree_plan = sink
+                .agg_specs
+                .iter()
+                .all(AggSpec::is_pure_count)
+                .then(|| MorselAggDegreePlan::prove(exec_ctx, &chain, &sink, &bound_nodes))
+                .flatten();
+
+            let completed_via_degree = if let Some(plan) = degree_plan {
+                let valid = super::morsel_agg_parallel::run_morsel_agg_degree_plan(
+                    exec_ctx,
+                    &chain,
+                    &residual,
+                    &bound_nodes,
+                    plan,
+                    can_parallel && super::parallel::can_run_parallel(graph),
+                    &mut sink,
+                )?;
+                if !valid {
+                    let (key_specs, agg_specs) = sink.into_specs_and_drop();
                     sink = AggregateSink::new(graph, &chain, params, key_specs, agg_specs, nslots)?;
                 }
-            }
-        } else {
-            answered = true;
-        }
-    }
+                valid
+            } else {
+                false
+            };
 
-    if !answered {
+            if !completed_via_degree {
+                let ran_parallel = can_parallel
+                    && super::morsel_agg_parallel::try_run_morsel_agg_general_parallel(
+                        exec_ctx,
+                        &chain,
+                        &residual,
+                        &bound_nodes,
+                        &mut sink,
+                    )?;
+                if !ran_parallel {
+                    let starts = if let Some(start_id) = bound_nodes[0] {
+                        vec![start_id]
+                    } else {
+                        scan_segment(exec_ctx, &chain.start, &residual)?
+                    };
+                    if !starts.is_empty() {
+                        let mut runner = PipelineRunner::new(exec_ctx, &chain)?;
+                        sink.set_bound_nodes(bound_nodes);
+                        runner.execute(&starts, &chain.start, &mut sink)?;
+                    }
+                }
+            }
+        }
+    } else {
         let mut runner = PipelineRunner::new(exec_ctx, &chain)?;
         for row in rows {
             let Some(bound_nodes) = extract_bound_nodes(&chain, row, nslots) else {
@@ -715,6 +787,7 @@ pub(crate) fn try_fold_morsel_agg(ctx: &FoldCtx<'_>) -> Result<Option<FoldedRetu
     let AggregateSink {
         storage,
         mut group_retained,
+        mut group_charge,
         key_specs,
         agg_specs,
         ..
@@ -745,6 +818,7 @@ pub(crate) fn try_fold_morsel_agg(ctx: &FoldCtx<'_>) -> Result<Option<FoldedRetu
                 groups,
                 node_order,
                 &mut group_retained,
+                &mut group_charge,
                 &mut rows,
             )?;
             rows
@@ -763,115 +837,4 @@ pub(crate) fn try_fold_morsel_agg(ctx: &FoldCtx<'_>) -> Result<Option<FoldedRetu
     };
 
     Ok(Some(finish_folded_rows(graph, &output, out)?))
-}
-
-fn for_each_single_node_group(
-    graph: &ExecGraph<'_>,
-    key_specs: &[KeySpec],
-    node_order: &[NodeId],
-    mut groups: IdMap<NodeId, Vec<AggAccum>>,
-    mut yield_group: impl FnMut(Vec<Value>, Vec<AggAccum>) -> Result<()>,
-) -> Result<()> {
-    let mut prop_bufs: Vec<Vec<Option<Value>>> = key_specs
-        .iter()
-        .map(|k| {
-            if matches!(k, KeySpec::NodeProp(_, _)) {
-                vec![None; BATCH_ROWS]
-            } else {
-                Vec::new()
-            }
-        })
-        .collect();
-
-    for chunk_ids in node_order.chunks(BATCH_ROWS) {
-        let chunk_len = chunk_ids.len();
-        for (k_idx, key) in key_specs.iter().enumerate() {
-            if let KeySpec::NodeProp(_, prop) = key {
-                graph.node_prop_batch(chunk_ids, prop, &mut prop_bufs[k_idx][..chunk_len]);
-            }
-        }
-        for (i, node_id) in chunk_ids.iter().enumerate() {
-            let accs = groups
-                .remove(node_id)
-                .expect("node_order only records keys inserted into groups");
-            let mut key_vals = Vec::with_capacity(key_specs.len());
-            for (k_idx, key) in key_specs.iter().enumerate() {
-                let val = match key {
-                    KeySpec::Node(_) => bind_node_stub(graph, *node_id),
-                    KeySpec::NodeProp(_, _) => prop_bufs[k_idx][i].take().unwrap_or(Value::Null),
-                    KeySpec::Rel(_) => unreachable!("Rel key not allowed in SingleNode"),
-                };
-                key_vals.push(val);
-            }
-            yield_group(key_vals, accs)?;
-        }
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn finish_single_node(
-    graph: &ExecGraph<'_>,
-    output_items: &[relate_ir::Projection],
-    ranks: &[Rank],
-    key_specs: &[KeySpec],
-    agg_specs_len: usize,
-    needs_post_merge: bool,
-    groups: IdMap<NodeId, Vec<AggAccum>>,
-    node_order: Vec<NodeId>,
-    retained: &mut RetainedTotal,
-    rows: &mut Vec<Row>,
-) -> Result<()> {
-    if groups.is_empty() {
-        return Ok(());
-    }
-
-    if !needs_post_merge {
-        rows.reserve(node_order.len());
-        for_each_single_node_group(graph, key_specs, &node_order, groups, |key_vals, accs| {
-            let finished: Result<Vec<Value>> = accs.into_iter().map(|a| a.finish()).collect();
-            let vals = finished?;
-            rows.push(project_ranked_row(output_items, ranks, &key_vals, |a| {
-                vals[a].clone()
-            }));
-            Ok(())
-        })?;
-    } else {
-        let mut merged: IndexMap<Vec<GroupKey>, (Vec<Value>, Vec<AggAccum>)> =
-            IndexMap::with_capacity(node_order.len());
-        for_each_single_node_group(graph, key_specs, &node_order, groups, |key_vals, accs| {
-            let group_keys: Vec<GroupKey> = key_vals.iter().map(GroupKey::new).collect();
-            if !merged.contains_key(&group_keys) {
-                let map_slots = merged.len();
-                retained.add_group_landing(
-                    graph,
-                    map_slots,
-                    &group_keys,
-                    key_vals.len(),
-                    SeatShape::of::<AggAccum>(agg_specs_len),
-                )?;
-            }
-            match merged.entry(group_keys) {
-                Entry::Occupied(mut entry) => {
-                    let (_, existing_accs) = entry.get_mut();
-                    for (a, b) in existing_accs.iter_mut().zip(accs) {
-                        a.merge_from(b, retained, graph)?;
-                    }
-                }
-                Entry::Vacant(entry) => {
-                    entry.insert((key_vals, accs));
-                }
-            }
-            Ok(())
-        })?;
-        rows.reserve(merged.len());
-        for (key_vals, accs) in merged.into_values() {
-            let finished: Result<Vec<Value>> = accs.into_iter().map(|a| a.finish()).collect();
-            let vals = finished?;
-            rows.push(project_ranked_row(output_items, ranks, &key_vals, |a| {
-                vals[a].clone()
-            }));
-        }
-    }
-    Ok(())
 }

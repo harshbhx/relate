@@ -52,8 +52,9 @@ A PROFILE operator's `actual` carries a `memo` dict — `probes`, `hits`,
 `inserts`, `refused`, `bytes`, `disabled_count` (and `kinds` on the root) —
 only when an expression memo was probed on it (ADR-0654); `bytes` is the
 memo tables' allocation, never part of `memory_bytes`. A vector `SEARCH`'s
-scan operator carries `vector_scan` — `{matrix, value_scan}` — saying which
-path served it (`value_scan: 1` means the packed matrix declined, ADR-0705);
+scan operator carries `vector_scan` — `{value_scan, companion}` — saying
+which path served it (`value_scan: 1` means the companion declined to the
+exact sweep; `companion: 1` is the binary companion, ADR-0424);
 `expand_into` and `hash_join` appear the same way, only when that operator ran.
 
 ## Gotchas
@@ -68,6 +69,9 @@ path served it (`value_scan: 1` means the packed matrix declined, ADR-0705);
   days, seconds and nanoseconds as Cypher keeps them, so `PT36H !=
   P1DT12H`; `.to_timedelta()` is the explicit lossy projection. Bind
   `relate.Duration(months=1)` for a month duration.
+- **Years outside 1..=9999 arrive as `str`** — a date or datetime with year
+  0, a negative year or a far year (`date('+10000-01-01')`) cannot be a
+  `datetime`; it crosses as the engine's ISO text (`"+10000-01-01"`).
 - **Vectors are `relate.Vector`** at every depth (`.coordinate_type`,
   `.dimension`, `.values`), never a dict; build new ones in Cypher with
   `vector($list, 3, FLOAT32)`.
@@ -78,7 +82,9 @@ path served it (`value_scan: 1` means the packed matrix declined, ADR-0705);
 - **Thread-affine connections** (`threadsafety` 1) — use a connection only
   on the thread that opened it; others get `ProgrammingError`.
 - **One writer process per database**; `read_only=True` opens are
-  unlimited. `:memory:` vanishes on close.
+  unlimited beside a writer for a **directory** store only — a `.rl`
+  bundle admits one process at a time, so a reader beside a live writer
+  fails `storage locked: <path>`. `:memory:` vanishes on close.
 - **Experimental Vortex store (ADR-0703)** — set
   `os.environ["RELATE_PREVIEW"] = "vortex-store"` before the **first**
   open: the variable is process-global, so every `relate.connect` /
@@ -98,4 +104,5 @@ path served it (`value_scan: 1` means the packed matrix declined, ADR-0705);
 Full contract: `docs/api/python/spec.md` (parameters, returned values,
 error classification, bookmarks, threading).
 - **Statement timeout (ADR-0692):** `conn.statement_timeout = seconds` bounds each statement on the connection (`None`/`0` clears; the default is none). A statement past it raises `OperationalError` (`query timed out after …`); the connection stays usable.
+- **Classification without execution (ADR-0773):** `conn.classify(statement, parameters)` returns a `ResultSummary` (query_type, plan, notifications; no rows) for the statement planned **as sent** and never executed — `classify("PROFILE CREATE (n)")` answers `"w"` and creates nothing; a syntax error raises the same text `execute` reports (no `EXPLAIN` prefix). Never opens a transaction. Native twin: `relate.Database.classify(query, params)`.
 - **Memory charge (ADR-0042):** `conn.memory_usage()` returns `relate.MemoryUsage(used, limit)` — the logical graph+index bytes the `RELATE_LOGICAL_GRAPH_SIZE_LIMIT` cap is enforced on (a vector is `16 + 2|4|8·dim`), not RSS; `limit` is `None` when unlimited.

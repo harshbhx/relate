@@ -19,31 +19,51 @@ use crate::row::Row;
 
 use super::super::match_folds::FoldCtx;
 use super::super::pushdown::{flatten_and_owned, match_scope, Residual};
-use super::matcher::{self, Chain, Contract};
+use super::matcher::{self, Chain};
 use super::program::NodeTarget;
 use super::{counted_return, kernels_stood_down, record_walk_start, scan_segment, scan_stream};
 
-/// A clause the count folds may take: a plain default-mode `MATCH` of one
-/// pattern entered with exactly one row, followed by a counted `RETURN`.
+/// A clause the count folds may take: a plain `MATCH` of one pattern
+/// (`DifferentRelationships`, or `RepeatableElements` via `open_any_mode`)
+/// entered with exactly one row, followed by a counted `RETURN`.
 pub(crate) struct CountEntry<'a> {
     graph: &'a ExecGraph<'a>,
     params: &'a BTreeMap<String, Value>,
     entering: &'a Row,
+    /// The `MATCH` clause's match mode (`DifferentRelationships` or
+    /// `RepeatableElements`).
+    pub(crate) match_mode: MatchMode,
     /// The `RETURN`'s one count item.
     pub(crate) item: &'a Projection,
     conjuncts: Vec<Expr>,
     /// The patterns with an exact `*k` spelling unrolled onto fixed hops;
     /// the unrolled pattern lives as long as the compile.
     compiled: Cow<'a, [PathPattern]>,
+    /// The clause's VALUE scope — the ladder's
+    /// ([`FoldCtx::value_scope`]), carried so the contract compile the
+    /// entry opens later reads it, never a fabricated empty one, and so
+    /// [`Self::exec_ctx`] — the one context every step the entry runs
+    /// under takes — derives from the same scope.
+    value_scope: crate::eval::ValueScope<'a>,
 }
 
 impl<'a> CountEntry<'a> {
-    /// The entry gates: `clauses` starts at the `MATCH`, its `RETURN`
-    /// follows. `None` is a decline — the caller keeps the unchanged plan.
+    /// The entry gates for default-mode (`DifferentRelationships`) count folds.
     pub(crate) fn open(ctx: &FoldCtx<'a>) -> Option<Self> {
+        Self::open_with_mode(ctx, false)
+    }
+
+    /// The entry gates accepting both `DifferentRelationships` and
+    /// `RepeatableElements` (used by `try_fold_morsel_count` so acyclic-chain
+    /// count DP can serve `REPEATABLE ELEMENTS` chains).
+    pub(crate) fn open_any_mode(ctx: &FoldCtx<'a>) -> Option<Self> {
+        Self::open_with_mode(ctx, true)
+    }
+
+    fn open_with_mode(ctx: &FoldCtx<'a>, allow_repeatable: bool) -> Option<Self> {
         let Some(Clause::Match {
             optional: false,
-            match_mode: MatchMode::DifferentRelationships,
+            match_mode,
             patterns,
             where_clause,
             search: None,
@@ -53,6 +73,11 @@ impl<'a> CountEntry<'a> {
         else {
             return None;
         };
+        if !matches!(match_mode, MatchMode::DifferentRelationships)
+            && !(allow_repeatable && matches!(match_mode, MatchMode::RepeatableElements))
+        {
+            return None;
+        }
         let [entering] = ctx.rows else {
             return None;
         };
@@ -71,11 +96,13 @@ impl<'a> CountEntry<'a> {
             graph: ctx.graph,
             params: ctx.params,
             entering,
+            match_mode: *match_mode,
             item,
             conjuncts,
             // The spelling gate lives in the matcher, beside the
             // plain-pattern proof it shares facts with.
             compiled: matcher::chain_spelling(patterns),
+            value_scope: ctx.value_scope,
         })
     }
 
@@ -94,20 +121,22 @@ impl<'a> CountEntry<'a> {
     /// contract family (the hub-star) or a pattern that does not compile has
     /// its own entry, and the count folds take chains only.
     pub(crate) fn chain(&self) -> Option<Box<Chain<'_>>> {
-        match matcher::compile(
-            &self.compiled,
-            MatchMode::DifferentRelationships,
-            self.entering,
-            &self.conjuncts,
-        ) {
-            Some(Contract::Chain(chain)) => Some(chain),
-            _ => None,
+        if !self.entering.is_empty() {
+            return None;
         }
+        let [path] = &*self.compiled else {
+            return None;
+        };
+        matcher::compile_chain_in_scope(path, &self.conjuncts, self.value_scope).map(Box::new)
     }
 
-    /// The execution context for this entry.
+    /// The execution context for this entry — built from the VALUE
+    /// scope the contract compile reads ([`Self::chain`]), so the
+    /// compile and every step the entry runs under (the scans, the
+    /// tallies, the degree count) read one scope, never the field by
+    /// hand beside a context that dropped it.
     pub(crate) fn exec_ctx(&self) -> ExecCtx<'a> {
-        ExecCtx::new(self.graph, self.params)
+        ExecCtx::new(self.graph, self.params).with_value_scope(self.value_scope)
     }
 
     /// Build the clause's [`Residual`] once and pass it with [`ExecCtx`] to `f`.

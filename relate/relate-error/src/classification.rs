@@ -18,9 +18,10 @@
 use crate::nested_class::{
     nested_error_class, nested_own_code, stringly_gql_status, GQLSTATUS_CONSTRAINT_CREATION_FAILED,
     GQLSTATUS_DATABASE_NOT_FOUND, GQLSTATUS_GENERAL, GQLSTATUS_INTERNAL,
-    GQLSTATUS_PARAMETER_MISSING, GQLSTATUS_PROCEDURE_CALL, GQLSTATUS_SYNTAX, GQLSTATUS_TYPE,
+    GQLSTATUS_PARAMETER_MISSING, GQLSTATUS_PROCEDURE_CALL, GQLSTATUS_SYNTAX,
+    GQLSTATUS_TRUNCATION_UNIT_TOO_LARGE, GQLSTATUS_TRUNCATION_UNIT_TOO_SMALL, GQLSTATUS_TYPE,
 };
-use relate_core::{ArgumentFault, ArithmeticFailure, Error};
+use relate_core::{ArgumentFault, ArithmeticFailure, Error, TruncationCondition};
 
 /// The `code` of a statement the parser rejects (engine `Syntax`).
 pub const SYNTAX_ERROR_CODE: &str = "Neo.ClientError.Statement.SyntaxError";
@@ -68,8 +69,22 @@ fn argument_fault_gql_status(fault: ArgumentFault) -> &'static str {
         ArgumentFault::UnknownCrs => "22N21",
         ArgumentFault::InvalidLatitude => "22N23",
         ArgumentFault::NonFiniteCoordinate => "22N24",
+        ArgumentFault::Overflow => "22N28",
         ArgumentFault::WrongType => GQLSTATUS_TYPE,
         ArgumentFault::General(_) => GQLSTATUS_GENERAL,
+    }
+}
+
+/// The GQLSTATUS of a temporal truncation unit-vs-kind condition — the
+/// one mapping the typed `TruncationUnit` row reads (the
+/// [`argument_fault_gql_status`] shape): the documented condition codes
+/// (`nested_class`), live's per-condition answers (probed 2026-12-04 on
+/// 2026.10.1 — `22G05` for the too-small family, `22000` for the
+/// too-large one).
+fn truncation_condition_gql_status(condition: TruncationCondition) -> &'static str {
+    match condition {
+        TruncationCondition::TooSmall => GQLSTATUS_TRUNCATION_UNIT_TOO_SMALL,
+        TruncationCondition::TooLarge => GQLSTATUS_TRUNCATION_UNIT_TOO_LARGE,
     }
 }
 
@@ -246,7 +261,9 @@ pub fn embedded_message(e: &Error) -> String {
     match error_info(e).stage {
         // The caller-facing classes cross at both boundaries.
         ErrorStage::Compile | ErrorStage::Runtime => e.to_string(),
-        ErrorStage::Internal if matches!(e, Error::Internal(_)) => INTERNAL_MESSAGE.to_string(),
+        ErrorStage::Internal if matches!(e.unlocated(), Error::Internal(_)) => {
+            INTERNAL_MESSAGE.to_string()
+        }
         ErrorStage::Internal => e.to_string(),
     }
 }
@@ -312,7 +329,10 @@ pub const INTERNAL_ERROR_INFO: ErrorInfo = ErrorInfo {
 /// ```
 pub fn error_info(e: &Error) -> ErrorInfo {
     use ErrorStage::{Compile, Runtime};
-    match e {
+    // A located error classifies as the error it wraps (ADR-0800): peeled
+    // once here, so no arm below sees the wrapper.
+    match e.unlocated() {
+        Error::Located { .. } => unreachable!("unlocated() peels every Located"),
         // --- Compile class: the statement is rejected before any work. ---
         Error::Syntax(payload) => ErrorInfo {
             neo4j_code: SYNTAX_ERROR_CODE,
@@ -375,6 +395,19 @@ pub fn error_info(e: &Error) -> ErrorInfo {
         Error::Type(_) | Error::TypeError(_) | Error::InvalidArgumentType(_) => ErrorInfo {
             neo4j_code: TYPE_ERROR_CODE,
             gql_status: GQLSTATUS_TYPE,
+            stage: Runtime,
+            retryable: false,
+        },
+        // The temporal truncation unit-vs-kind rejection is one typed
+        // condition (REL8-2829, the `ArgumentValue`/`ArgumentFault`
+        // shape): the condition selects live's per-condition GQLSTATUS
+        // while the class, the code and the stage stay the type family's
+        // — live reports every shape as
+        // `Neo.ClientError.Statement.TypeError` (probed 2026-12-04 on
+        // 2026.10.1).
+        Error::TruncationUnit { condition, .. } => ErrorInfo {
+            neo4j_code: TYPE_ERROR_CODE,
+            gql_status: truncation_condition_gql_status(*condition),
             stage: Runtime,
             retryable: false,
         },

@@ -148,3 +148,23 @@ GiB. The matrix leads the value scan by 1.24x at 100,000 and about 1.2x at
 10,000 x 1024, 100,000 x 1024 and 1,000,000 x 1024. Step 3: a no-lost-top-k
 test, scalar against SIMD, the ISA gate. Step 2: estimator error, seed
 determinism, the declines, build cost, PROFILE tests.
+
+## Later references
+
+[ADR-0780](./0780-companion-default-on.md): the default flip decision 7
+deferred. The companion is on by default for a BINARY-quantized index (the
+DDL default); `RELATE_VECTOR_COMPANION=off` is the escape hatch, and
+non-BINARY indexes keep the exact paths.
+
+[ADR-0786](./0786-vector-matrix-deleted.md): decision 5's deletion gate fired.
+The same-VM measurement put the matrix at 1.38x (100,000 x 1024) and 1.45x
+(1,000,000 x 1024) over the exact `Value` scan while costing +404 MiB and
++3,968 MiB RSS, and the default-on companion means a BINARY search never uses
+it; the matrix is deleted. `RELATE_VECTOR_COMPANION=off` now selects the exact
+`Value` scan for every index.
+
+[ADR-0801](./0801-vector-companion-overfetch-default.md): decision 5's rerank
+floor is 24, and the closing pass
+[ADR-0784](./0784-vector-companion-rerank-guarantee.md) added is deleted. The
+two-stage prune-then-exact-rerank design stands; recall is set by the
+expansion width.

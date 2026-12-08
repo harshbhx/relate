@@ -27,8 +27,23 @@ pub use expr::*;
 pub use label_expr::*;
 pub use pattern::*;
 
+/// One `<value initializer>` (`<binding variable> = <value expression>`) inside
+/// a GQL `VALUE` definition.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ValueBinding {
+    pub name: SmallName,
+    pub expr: Expr,
+}
+
+/// One `VALUE <binding> = <expr> [, <binding> = <expr> ...]` definition clause.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ValueClause {
+    pub bindings: Vec<ValueBinding>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Query {
+    pub value_defs: Vec<ValueClause>,
     pub parts: Vec<SingleQuery>,
     /// `union_all[i]` applies between `parts[i]` and `parts[i+1]`.
     pub union_all: Vec<bool>,
@@ -37,31 +52,45 @@ pub struct Query {
 }
 
 impl Query {
+    /// Every stage of this query's `NEXT` chain, this query first — the
+    /// one stage cursor the chain walks ride: [`Self::final_stage`] here
+    /// and the clause-tree walk's per-stage descent (`walk_query_at`), so
+    /// neither re-spells the `while let Some(next)` loop by hand. UNION
+    /// arms are `parts` *inside* one `Query`, so the chain walk needs no
+    /// union guard.
+    pub(crate) fn stages(&self) -> impl Iterator<Item = &Query> {
+        std::iter::successors(Some(self), |stage| stage.next.as_deref())
+    }
+
     /// The end of this query's `NEXT` chain — its true terminal stage
     /// (CIP-213), not its own first stage. UNION arms are `parts` *inside*
     /// one `Query`, so the chain walk needs no union guard. The one
     /// IR-level spelling of the cursor the planner's projection checks and
     /// the executor's stage handling mirror.
     pub fn final_stage(&self) -> &Query {
-        let mut tail = self;
-        while let Some(next) = tail.next.as_deref() {
-            tail = next;
+        let mut stage = self;
+        while let Some(next) = stage.next.as_deref() {
+            stage = next;
         }
-        tail
+        stage
     }
 
-    /// Whether this query is one flat part with no `NEXT` stage — no
-    /// UNION arms, no stage chain. The one IR spelling of the fact, read
-    /// by the subquery fast paths that need a single clause list (the
-    /// import-invariant shared execution, the `IN TRANSACTIONS` batch
-    /// pass, ADR-0669), so none re-spells the two conjuncts.
+    /// Whether this query is one flat part with no `NEXT` stage and no `VALUE`
+    /// definitions — no UNION arms, no stage chain, no scope-constant prelude.
+    /// The one IR spelling of the fact, read by the subquery fast paths that
+    /// need a single clause list (the import-invariant shared execution, the
+    /// `IN TRANSACTIONS` batch pass, ADR-0669), so none re-spells the conjuncts.
     pub fn is_single_flat_part(&self) -> bool {
-        self.next.is_none() && self.parts.len() == 1
+        self.value_defs.is_empty()
+            && self.next.is_none()
+            && self.parts.len() == 1
+            && self.parts[0].value_defs.is_empty()
     }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SingleQuery {
+    pub value_defs: Vec<ValueClause>,
     pub clauses: Vec<Clause>,
 }
 
@@ -326,6 +355,7 @@ pub enum Clause {
         optional: bool,
         scope: CallScope,
         in_transactions: Option<InTransactions>,
+        origin: CallOrigin,
     },
     /// CIP-135 top-level WHEN/THEN/ELSE.
     Conditional {
@@ -505,14 +535,21 @@ pub fn var_prop(expr: &Expr) -> Option<(&SmallName, &SmallName)> {
     Some((v, key))
 }
 
+/// [`var_prop`] with the key's plan-resolved token beside the borrowed
+/// names: the one recognizer of a token-carrying `<var>.<key>`; the owned
+/// [`var_prop_named`] and the planner's order module derive from it.
+pub fn var_prop_token(expr: &Expr) -> Option<(&SmallName, &SmallName, relate_names::Token)> {
+    let Expr::Property { key_id, .. } = expr else {
+        return None;
+    };
+    var_prop(expr).map(|(var, key)| (var, key, *key_id))
+}
+
 /// [`var_prop`] with the key as the shared [`relate_names::NamedToken`]:
 /// the written name beside its plan-resolved token, for the executor reads
 /// that skip the by-name interner lookup.
 pub fn var_prop_named(expr: &Expr) -> Option<(&SmallName, relate_names::NamedToken)> {
-    let Expr::Property { key_id, .. } = expr else {
-        return None;
-    };
-    var_prop(expr).map(|(var, key)| (var, (key.clone(), *key_id)))
+    var_prop_token(expr).map(|(var, key, token)| (var, (key.clone(), token)))
 }
 
 /// The owned spelling of the `<var>.<key>` pair (filters and plan

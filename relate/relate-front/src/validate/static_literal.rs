@@ -1,24 +1,23 @@
 //! The literal-type and constant vocabulary the static validation rules
 //! share: the statically-known kind and value of a literal expression (the
-//! core [`LiteralValueKind`] table), the arithmetic and concat/regex
-//! operator sets, the boolean-position policy ([`boolean_operand_check`]
-//! and its answer's shared sentence binding, [`list_returning_builtin_error`]
-//! — each position binds its own literal-rule sentence), the list-operand
-//! gate ([`require_list_operand`] with its temporal-constructor half
-//! [`reject_temporal_list_operand`]), the deny-set static rejection
+//! core [`LiteralValueKind`] table), the arithmetic, concat, regex and
+//! negate operator sets, the list-operand
+//! gate ([`require_list_operand`] with the temporal-domain rejection
+//! [`reject_temporal_operand`]), the operand-level temporal
+//! classification ([`temporal_operand_kind`]), the deny-set static rejection
 //! ([`reject_static_type_in`]), and the constant fold. The one
 //! lower home [`super::static_types`] (the operator gate),
 //! [`super::static_calls`] (the builtin-call argument rules) and
 //! [`super::static_arithmetic`] (the quantifier/`reduce()` arithmetic
-//! rules) build on, so none imports the other's vocabulary.
+//! rules) build on, so none imports the other's vocabulary — and the
+//! boolean-position policy ([`super::boolean_position`]) sits above.
 
-use relate_core::{builtin_returns_list, LiteralValueKind, Value};
+use relate_core::{temporal::TemporalKind, LiteralValueKind, Value};
 use relate_error::{EngineError, ErrorKind};
-use relate_parser::{Expr, LiteralValue};
+use relate_parser::{Expr, ExprKind, LiteralValue};
 
-use crate::ast::tree::{is_boolean_operator, unparen};
-
-use relate_core::temporal::TemporalKind;
+use crate::ast::number_token::{number_token, NumberToken};
+use crate::ast::tree::unparen;
 
 /// The env-less default of [`static_type_in`]: every variable is
 /// runtime-decided.
@@ -48,21 +47,32 @@ pub(super) fn static_type_in(
     expr: &Expr,
     env: &impl Fn(&relate_names::SmallName) -> Option<LiteralValueKind>,
 ) -> Option<LiteralValueKind> {
-    match unparen(expr) {
+    match &unparen(expr).kind {
         // A literal, or a plan-cache placeholder for one (ADR-0503): the
         // value fold decides the type. A caller's own parameter is `None`
         // and is checked at runtime.
-        Expr::Literal(_) | Expr::Parameter(_) => static_value_kind(expr),
-        Expr::Variable(name) => env(name),
-        Expr::List(_) => Some(LiteralValueKind::List),
-        Expr::Map(_) => Some(LiteralValueKind::Map),
-        Expr::Unary(unary) => match unary.op {
-            "NOT" => Some(LiteralValueKind::Boolean),
-            "-" | "+" => static_type_in(&unary.expr, env).filter(|ty| ty.is_numeric()),
-            _ => None,
-        },
-        Expr::Binary(binary) => static_binary_type(binary.op, &binary.left, &binary.right, env),
-        Expr::Comparison(_) => Some(LiteralValueKind::Boolean),
+        ExprKind::Literal(_) | ExprKind::Parameter(_) => static_value_kind(expr),
+        ExprKind::Variable(name) => env(name),
+        // The shape-decided arms read relate-core's one shape home —
+        // the same mapping the plan-cache hit veto's pin-model mirror
+        // reads, so the two folds can never disagree about a shape.
+        ExprKind::List(_) => Some(relate_core::shape_kind(relate_core::DecidedShape::List)),
+        ExprKind::Map(_) => Some(relate_core::shape_kind(relate_core::DecidedShape::Map)),
+        // The operator arms fold through relate-core's one operator
+        // table — the same policy the plan-cache hit veto's
+        // re-derivation folds through, so the cold compile and the
+        // veto's re-fold can never disagree.
+        ExprKind::Unary(unary) => {
+            relate_core::unary_operator_kind(unary.op, static_type_in(&unary.expr, env))
+        }
+        ExprKind::Binary(binary) => relate_core::binary_operator_kind(
+            binary.op,
+            static_type_in(&binary.left, env),
+            static_type_in(&binary.right, env),
+        ),
+        ExprKind::Comparison(_) => Some(relate_core::shape_kind(
+            relate_core::DecidedShape::Comparison,
+        )),
         _ => None,
     }
 }
@@ -79,9 +89,9 @@ pub(super) fn static_value_kind(expr: &Expr) -> Option<LiteralValueKind> {
 /// The one list-source derivation both list predicates read, so the
 /// placeholder rule lives once.
 pub(super) fn static_list_element_kinds(list: &Expr) -> Option<Vec<Option<LiteralValueKind>>> {
-    match unparen(list) {
-        Expr::List(items) => Some(items.iter().map(static_literal_type).collect()),
-        Expr::Parameter(name) => match relate_core::auto_literal(name) {
+    match &unparen(list).kind {
+        ExprKind::List(items) => Some(items.iter().map(static_literal_type).collect()),
+        ExprKind::Parameter(name) => match relate_core::auto_literal(name) {
             Some(Value::List(items)) => {
                 Some(items.iter().map(LiteralValueKind::of_value).collect())
             }
@@ -96,23 +106,35 @@ pub(super) fn static_list_element_kinds(list: &Expr) -> Option<Vec<Option<Litera
 /// A caller's own parameter and every non-literal expression are `None`.
 /// [`constant_value`] layers its map marker and arithmetic fold on top.
 pub(super) fn static_value(expr: &Expr) -> Option<Value> {
-    match unparen(expr) {
-        Expr::Literal(LiteralValue::Null) => Some(Value::Null),
-        Expr::Literal(LiteralValue::Bool(value)) => Some(Value::Bool(*value)),
-        Expr::Literal(LiteralValue::Integer(value)) => Some(Value::Int(*value)),
-        Expr::Literal(LiteralValue::Float(value)) => Some(Value::Float(*value)),
-        Expr::Literal(LiteralValue::String(value)) => Some(Value::String(value.as_str().into())),
-        Expr::List(items) => {
+    match &unparen(expr).kind {
+        ExprKind::Literal(LiteralValue::Null) => Some(Value::Null),
+        ExprKind::Literal(LiteralValue::Bool(value)) => Some(Value::Bool(*value)),
+        ExprKind::Literal(LiteralValue::Integer(value)) => Some(Value::Int(*value)),
+        ExprKind::Literal(LiteralValue::Float(value)) => Some(Value::Float(*value)),
+        ExprKind::Literal(LiteralValue::String(value)) => {
+            Some(Value::String(value.as_str().into()))
+        }
+        ExprKind::List(items) => {
             Value::checked_list(items.iter().map(static_value).collect::<Option<Vec<_>>>()?).ok()
         }
-        Expr::Parameter(name) => relate_core::auto_literal(name),
-        Expr::Unary(unary) if unary.op == "+" => static_value(&unary.expr),
-        Expr::Unary(unary) if unary.op == "-" => match static_value(&unary.expr)? {
-            Value::Int(value) => value.checked_neg().map(Value::Int),
-            Value::Float(value) => Some(Value::Float(-value)),
-            _ => None,
+        ExprKind::Parameter(name) => relate_core::auto_literal(name),
+        ExprKind::Unary(unary) if is_unary_plus_operator(unary.op) => static_value(&unary.expr),
+        ExprKind::Unary(unary) if is_negate_operator(unary.op) => match number_token(&unary.expr) {
+            Some(NumberToken::Float(value)) => Some(Value::Float(-value)),
+            _ => relate_core::negate_number(&static_value(&unary.expr)?),
         },
         _ => None,
+    }
+}
+
+/// Whether `expr` is a literal *spelling* — a literal, a list or map
+/// literal, a sign over a literal, a plan-cache placeholder: the
+/// vocabulary the planner's predicate-root rejection answers itself. A
+/// constant expression over literals (`1 + 1`) is not one.
+pub(super) fn is_literal_spelling(expr: &Expr) -> bool {
+    match &unparen(expr).kind {
+        ExprKind::List(_) | ExprKind::Map(_) => true,
+        _ => static_value(unparen(expr)).is_some(),
     }
 }
 
@@ -156,6 +178,14 @@ pub(super) fn static_type_outside(
     outside(static_literal_type(expr), allowed)
 }
 
+/// Attaches `node`'s source span to a rejection that carries none
+/// (ADR-0800): the one spelling of "locate this check's error at this
+/// node", so the operand-level gates and the per-node visitors cannot
+/// drift. An error an inner gate already located keeps its tighter span.
+pub(super) fn at_node<T>(node: &Expr, result: Result<T, EngineError>) -> Result<T, EngineError> {
+    result.map_err(|e| e.located(node.span))
+}
+
 /// The one static-argument rejection decision every gate below spells: an
 /// undecided type is deferred to the runtime, a known type inside `allowed`
 /// passes, and anything else is the caller's authored sentence under the
@@ -186,53 +216,88 @@ pub(super) fn require_static_type(
 
 /// The one list-operand gate the `IN`, quantifier and `allReduce()` list
 /// positions read, both halves stated once: a statically-known operand
-/// outside `LIST_OR_NULL` is the position's rejection, and a temporal
-/// constructor call is the same rejection —
-/// [`reject_temporal_list_operand`] owns that half. `phrase` is the
-/// position's own sentence head (`"IN requires a list"`,
-/// `"quantifier needs a list"`), so each position keeps its authored
-/// wording while one gate owns the rule.
+/// outside `LIST_OR_NULL` is the position's rejection, and a
+/// temporal-returning builtin call is the same rejection —
+/// [`reject_temporal_operand`] owns that half, the list positions
+/// keeping their own sentence. `phrase` is the position's own sentence
+/// head (`"IN requires a list"`, `"quantifier needs a list"`), so each
+/// position keeps its authored wording while one gate owns the rule.
 pub(super) fn require_list_operand(operand: &Expr, phrase: &str) -> Result<(), EngineError> {
     require_static_type(operand, LIST_OR_NULL, |ty| {
         format!("{phrase}, got {}", ty.name())
     })?;
-    reject_temporal_list_operand(operand, || format!("{phrase}, got a temporal value"))
+    reject_temporal_operand(operand, |_| format!("{phrase}, got a temporal value"))
 }
 
-/// The temporal constructor kind a direct call spells — the one
-/// name-classification shape the `IN` list rule
-/// ([`reject_temporal_list_operand`]) and the boolean-position policy
-/// ([`boolean_operand_check`]) both read: the family's declared result
-/// domain is knowable by the call's name alone, whatever its arguments
-/// spell. The classifier is case-insensitive and allocates nothing, so
-/// no caller folds or copies the name first. `None` for every
-/// non-constructor call.
-fn temporal_constructor_kind(call: &relate_parser::FunctionCallExpr) -> Option<TemporalKind> {
-    call.name.with_str(relate_core::temporal::constructor_kind)
+/// The one spelling of live's STRING-operand mismatch sentence — `Type
+/// mismatch: expected String but was Integer`, the offending kind in its
+/// CamelCase name — that every STRING-requiring static site renders (the
+/// `=~` operand, the temporal constructors' pattern, the statically-typed
+/// STRING builtin inputs); each site keeps its own error class.
+pub(super) fn string_type_mismatch(ty: &LiteralValueKind) -> String {
+    format!("Type mismatch: expected String but was {}", ty.camel_name())
 }
 
-/// The temporal-constructor half of the list-operand rule, stated once:
-/// a temporal constructor call's declared result domain is one temporal
-/// value or null, never a list, so the list-requiring position rejects
+/// The temporal kind a direct builtin call's catalog-declared return
+/// type carries: the constructors, the clock spellings (`date.realtime()`,
+/// `datetime.transaction()`, …) and the value-accessing builtins
+/// (`duration.between()`, `<kind>.truncate()`, `datetime.fromepoch()`, …)
+/// all declare one temporal value or null as their result domain,
+/// knowable by the call's name alone, whatever its arguments spell
+/// (REL8-2761 — the constructor-only classification let the accessor
+/// spellings past the absorbing-constant fold). The classifier is
+/// case-insensitive and allocates nothing, so no caller folds or copies
+/// the name first. `None` for every other call; the static rules read
+/// it through [`temporal_operand_kind`], its operand-level shape.
+fn temporal_return_kind(call: &relate_parser::FunctionCallExpr) -> Option<TemporalKind> {
+    call.name
+        .with_str(relate_core::temporal::builtin_temporal_kind)
+}
+
+/// The temporal kind an *operand* spells when it is a direct builtin
+/// call — [`temporal_return_kind`]'s paren-transparent operand shape, the
+/// one classification walk (`unparen` → call → classifier) the static
+/// rules read, so the walk cannot fork per rule: the `IN` list rule
+/// ([`reject_temporal_operand`]) and the unary-minus duration rule
+/// (`static_types`' negation gate). `None` for every other operand —
+/// the kind of a row-decided value is the runtime's to answer.
+pub(super) fn temporal_operand_kind(operand: &Expr) -> Option<TemporalKind> {
+    match &unparen(operand).kind {
+        ExprKind::FunctionCall(call) => temporal_return_kind(call),
+        _ => None,
+    }
+}
+
+/// The temporal-domain rejection, stated once: a temporal-returning
+/// builtin call's declared result domain is one temporal value or null,
+/// never what a value-reading position requires, so the position rejects
 /// it with its own sentence — live Neo4j 2026.11 (Cypher 25) reports the
 /// same compile-time mismatch (`Type mismatch: expected List<T> but was
-/// Date`). The result type is the constructor's, not the arguments', so
-/// every argument spelling qualifies — a folding constant, a parameter,
-/// a clock map, null — and the classification is the one
-/// [`temporal_constructor_kind`] shape. A list operand of temporal
+/// Date`). The result type is the call's declared one, not the
+/// arguments', so every argument spelling qualifies — a folding
+/// constant, a parameter, a clock map, null — and the classification is
+/// the one [`temporal_operand_kind`] walk, constructors and accessor
+/// spellings alike (REL8-2761). `detail` receives the classified kind,
+/// so a position either names it (the unary-minus arm's `expected Float
+/// or Integer but was <Kind>`) or keeps its own sentence (the list
+/// positions' `got a temporal value`). A list operand of temporal
 /// *elements* (`x IN [date('2024-01-01')]`) is a list and stays the
 /// runtime's to answer, as does every operand whose type only a row
 /// decides.
-pub(super) fn reject_temporal_list_operand(
+pub(super) fn reject_temporal_operand(
     operand: &Expr,
-    detail: impl FnOnce() -> String,
+    detail: impl FnOnce(TemporalKind) -> String,
 ) -> Result<(), EngineError> {
-    match unparen(operand) {
-        Expr::FunctionCall(call) if temporal_constructor_kind(call).is_some() => Err(
-            EngineError::semantic(ErrorKind::InvalidArgumentType, detail()),
-        ),
-        _ => Ok(()),
+    if let Some(kind) = temporal_operand_kind(operand) {
+        return at_node(
+            operand,
+            Err(EngineError::semantic(
+                ErrorKind::InvalidArgumentType,
+                detail(kind),
+            )),
+        );
     }
+    Ok(())
 }
 
 /// [`require_static_type`] under a caller-chosen error class — the
@@ -244,7 +309,10 @@ pub(super) fn require_static_type_kind(
     kind: ErrorKind,
     detail: impl FnOnce(&LiteralValueKind) -> String,
 ) -> Result<(), EngineError> {
-    reject_static_type(static_literal_type(expr), allowed, kind, detail)
+    at_node(
+        expr,
+        reject_static_type(static_literal_type(expr), allowed, kind, detail),
+    )
 }
 
 /// The deny-set sibling of [`require_static_type_kind`]: reject `expr`
@@ -263,7 +331,9 @@ pub(super) fn reject_static_type_in(
     detail: impl FnOnce() -> String,
 ) -> Result<(), EngineError> {
     match static_literal_type(expr) {
-        Some(ty) if denied.contains(&ty) => Err(EngineError::semantic(kind, detail())),
+        Some(ty) if denied.contains(&ty) => {
+            at_node(expr, Err(EngineError::semantic(kind, detail())))
+        }
         _ => Ok(()),
     }
 }
@@ -309,139 +379,59 @@ pub(super) const STRING_OR_LIST_OR_NULL: &[LiteralValueKind] = &[
     LiteralValueKind::Null,
 ];
 
-/// The types a boolean operand admits: BOOLEAN, plus NULL (three-valued
-/// logic). One list, consulted by the boolean-position policy below.
-pub(super) const BOOLEAN_OPERAND_TYPES: &[LiteralValueKind] =
+/// The types a boolean position admits: BOOLEAN, plus NULL (three-valued
+/// logic). The one table the boolean-position policy's derived types
+/// read (`static_result`'s `may_be_boolean`).
+pub(super) const BOOLEAN_OR_NULL: &[LiteralValueKind] =
     &[LiteralValueKind::Boolean, LiteralValueKind::Null];
 
-use super::functions::function_preview_feature;
-
-/// The boolean-position policy's answer for one operand, stated as the
-/// type it is — one flat vocabulary, no nesting: a rule violation (each
-/// carrying what its rejection sentence needs), an explicitly deferred
-/// name, or no violation.
-pub(super) enum BooleanOperandCheck {
-    /// The operand may hold a boolean.
-    Admitted,
-    /// ADR-0566's literal rule: a statically-known non-boolean, non-null
-    /// literal, with the offending kind for the sentence.
-    NonBooleanLiteral(LiteralValueKind),
-    /// ADR-0715's list rule: a direct builtin call whose
-    /// catalog-declared return type is a list, or a `COLLECT { … }`
-    /// subquery expression (a list by construction).
-    ListReturning,
-    /// The temporal constructor family's declared result domain: one
-    /// temporal value or null, never a boolean — the same declared-domain
-    /// fact the `IN` list rule reads ([`reject_temporal_list_operand`]),
-    /// with the kind for the sentence, rendered through its CamelCase
-    /// name like the literal rule's kind.
-    Temporal(TemporalKind),
-    /// A preview-gated name (ADR-0497 §4): not this policy's call. The
-    /// admission gate — later in the boundary's validation sequence —
-    /// owns the name, answering UnknownFunction while its feature is
-    /// off, so every boolean position defers rather than answer for a
-    /// name the catalogue must not list.
-    DeferredToAdmission,
-}
-
-/// The literal rule's per-position policy: every full-policy boolean
-/// position rejects a statically-known non-boolean literal, while the
-/// predicate-position roots leave that rejection to the planner — its
-/// 42N06 SyntaxError class is the pinned root sentence, so the front's
-/// root check passes the literal answer through.
+/// The list-by-construction shapes, as data: the one vocabulary the
+/// boolean-position policy (`boolean_position`) and the system-database
+/// graph-read policy (`validate::show`'s phrase, through
+/// [`is_graph_reading_construction`]) both read, so the "a list by
+/// construction" fact is asked once.
 #[derive(Clone, Copy)]
-pub(super) enum LiteralRule {
-    /// Reject the literal through the position's operand-mismatch
-    /// sentence, like every other rule.
-    Reject,
-    /// Pass the literal answer: the planner's own root rejection owns
-    /// it.
-    LeaveToThePlanner,
+pub(super) enum ListConstruction {
+    /// A list comprehension (`[x IN xs | …]`).
+    Comprehension,
+    /// A `COLLECT { … }` subquery expression.
+    CollectSubquery,
+    /// A pattern comprehension (`[(n)-->(m) | m]`).
+    PatternComprehension,
 }
 
-impl BooleanOperandCheck {
-    /// One position's rejection decision for this answer: the two
-    /// operand-mismatch rules — literal and temporal — render the kind's
-    /// CamelCase name through the caller's own sentence binding (one
-    /// dispatcher, so no position restates the arm set), the list rule
-    /// keeps ADR-0715's shared coercion sentence, and a gated name
-    /// defers to the admission gate. The literal arm reads the
-    /// position's [`LiteralRule`] — the one parameter the policies
-    /// differ by.
-    pub(super) fn reject(
-        self,
-        literal: LiteralRule,
-        operand_mismatch: impl FnOnce(&str) -> EngineError,
-    ) -> Result<(), EngineError> {
+impl ListConstruction {
+    /// Whether the construction reads the graph by itself — a `COLLECT
+    /// { }` subquery or a pattern comprehension do, a list comprehension
+    /// does not. Exhaustive, so a new shape decides here.
+    fn reads_graph(self) -> bool {
         match self {
-            Self::NonBooleanLiteral(kind) => match literal {
-                LiteralRule::Reject => Err(operand_mismatch(kind.camel_name())),
-                LiteralRule::LeaveToThePlanner => Ok(()),
-            },
-            Self::Temporal(kind) => Err(operand_mismatch(kind.camel_name())),
-            Self::ListReturning => Err(list_returning_builtin_error()),
-            Self::DeferredToAdmission | Self::Admitted => Ok(()),
+            Self::CollectSubquery | Self::PatternComprehension => true,
+            Self::Comprehension => false,
         }
     }
 }
 
-/// ADR-0715's rejection: the reference server's coercion sentence for a
-/// list-returning builtin call in a boolean position, `TypeError` class
-/// — the one sentence binding every boolean position reads for the list
-/// rule (positions that pin their own sentence keep it for the literal
-/// rule).
-pub(super) fn list_returning_builtin_error() -> EngineError {
-    EngineError::semantic(
-        ErrorKind::TypeError,
-        "invalid coercion. Cannot coerce LIST to BOOLEAN.",
-    )
+/// The list-construction shape `expr` spells, or `None` for any other
+/// expression. Paren-transparent at entry, like the module's other shape
+/// resolvers (`static_type_in`, `static_value`, `constant_value`), so
+/// every reader answers the same expression identically and no caller
+/// remembers a precondition.
+pub(super) fn list_construction(expr: &Expr) -> Option<ListConstruction> {
+    match &unparen(expr).kind {
+        ExprKind::ListComprehension(_) => Some(ListConstruction::Comprehension),
+        ExprKind::CollectSubquery(_) => Some(ListConstruction::CollectSubquery),
+        ExprKind::PatternComprehension(_) => Some(ListConstruction::PatternComprehension),
+        _ => None,
+    }
 }
 
-/// Whether the expression is a list by its construction — a `COLLECT { }`
-/// subquery or a pattern comprehension — the one named grouping the
-/// boolean-position policy and the system-database graph-read policy
-/// (`validate::show::system_graph_read_phrase`) both read.
-pub(super) fn is_list_by_construction(expr: &Expr) -> bool {
-    matches!(
-        expr,
-        Expr::CollectSubquery(_) | Expr::PatternComprehension(_)
-    )
-}
-
-/// The boolean-position policy, detection stated once: which rule (if
-/// any) the operand violates, in check order — the literal rule, then
-/// the list rule, then the temporal-constructor rule — with gated names
-/// explicitly deferred to the admission gate. Every boolean position
-/// reads this one classifier and binds its own sentence and class to the
-/// violation: `static_types`' operator arms and predicate roots, and
-/// `static_calls`' `allReduce()` predicate. It lives here — the shared
-/// vocabulary home both siblings build on — so neither validator imports
-/// the other's policy.
-pub(super) fn boolean_operand_check(operand: &Expr) -> BooleanOperandCheck {
-    if let Some(kind) = static_type_outside(operand, BOOLEAN_OPERAND_TYPES) {
-        return BooleanOperandCheck::NonBooleanLiteral(kind);
-    }
-    let operand = unparen(operand);
-    if is_list_by_construction(operand) {
-        return BooleanOperandCheck::ListReturning;
-    }
-    if let Expr::FunctionCall(call) = operand {
-        // One lowered spelling serves both lower-case-demanding name
-        // facts (the gated table compares case-insensitively, the list
-        // table demands lower-case); the temporal rule classifies the
-        // same call through the shared helper, which needs no fold.
-        let name = call.name.with_str(str::to_ascii_lowercase);
-        if function_preview_feature(&name).is_some() {
-            return BooleanOperandCheck::DeferredToAdmission;
-        }
-        if builtin_returns_list(&name) {
-            return BooleanOperandCheck::ListReturning;
-        }
-        if let Some(kind) = temporal_constructor_kind(call) {
-            return BooleanOperandCheck::Temporal(kind);
-        }
-    }
-    BooleanOperandCheck::Admitted
+/// Whether the expression is a list construction that reads the graph
+/// ([`ListConstruction::reads_graph`]) — the projection the
+/// system-database graph-read policy
+/// (`validate::show::system_graph_read_phrase`) reads.
+pub(super) fn is_graph_reading_construction(expr: &Expr) -> bool {
+    list_construction(expr).is_some_and(ListConstruction::reads_graph)
 }
 
 /// The one spelling of "this argument must be an integer": reject a
@@ -466,15 +456,52 @@ pub(super) fn require_integer_argument(
 }
 
 /// The arithmetic-operator vocabulary: the six binary operators whose result
-/// type is decided by their numeric operands ([`static_binary_type`]) and that
-/// the static rejection rules search a body for. The one table;
-/// The quantifier rule's failing-operator set is this one minus `+`, which is also string
-/// concatenation and list append and so is not a guaranteed type error.
-const ARITHMETIC_OPS: [&str; 6] = ["+", "-", "*", "/", "%", "^"];
+/// type their operands decide, and that the static rejection rules search
+/// a body for. The one table, as a type, so a reader matching on it is
+/// exhaustive; the quantifier rule's failing-operator set is this one minus
+/// `+`, which is also string concatenation and list append and so is not a
+/// guaranteed type error.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ArithmeticOp {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Modulo,
+    Power,
+}
 
-/// Whether `op` is one of the [`ARITHMETIC_OPS`].
+impl ArithmeticOp {
+    /// The operator `op` spells, `None` for any non-arithmetic spelling.
+    pub(super) fn of(op: &str) -> Option<Self> {
+        Some(match op {
+            "+" => Self::Add,
+            "-" => Self::Subtract,
+            "*" => Self::Multiply,
+            "/" => Self::Divide,
+            "%" => Self::Modulo,
+            "^" => Self::Power,
+            _ => return None,
+        })
+    }
+
+    /// The operator's AST spelling — the text relate-core's operator
+    /// table keys on, so a reader holding the enum never re-derives it.
+    pub(super) fn text(self) -> &'static str {
+        match self {
+            Self::Add => "+",
+            Self::Subtract => "-",
+            Self::Multiply => "*",
+            Self::Divide => "/",
+            Self::Modulo => "%",
+            Self::Power => "^",
+        }
+    }
+}
+
+/// Whether `op` is one of the [`ArithmeticOp`]s.
 pub(super) fn is_arithmetic_op(op: &str) -> bool {
-    ARITHMETIC_OPS.contains(&op)
+    ArithmeticOp::of(op).is_some()
 }
 
 /// The list/string concatenation operator (`||`): the static-layer
@@ -489,79 +516,19 @@ pub(super) fn is_regex_operator(op: &str) -> bool {
     op == "=~"
 }
 
-/// The numeric promotion of a binary arithmetic over two *numeric* kinds —
-/// the one Int/Float decision, with the numeric precondition in the same
-/// home: `None` unless both operands are numeric.
-fn numeric_result(left: LiteralValueKind, right: LiteralValueKind) -> Option<LiteralValueKind> {
-    if !left.is_numeric() || !right.is_numeric() {
-        return None;
-    }
-    Some(
-        if left == LiteralValueKind::Float || right == LiteralValueKind::Float {
-            LiteralValueKind::Float
-        } else {
-            LiteralValueKind::Integer
-        },
-    )
+/// The unary negation operator (`-`): the [`is_concat_operator`] contract
+/// — an operator spelling lives beside the checks that read it, never
+/// inline at a use site.
+pub(super) fn is_negate_operator(op: &str) -> bool {
+    op == "-"
 }
 
-/// The one `+` operand-pair classification (Neo4j's result rule): a
-/// container or null operand stays runtime-decided (append/propagation);
-/// a String operand makes it a String concatenation; two numerics take
-/// the numeric promotion; every other pair is runtime-decided. The
-/// operator table's `+` arm is its one consumer — a `reduce` body's `+`
-/// reaches it through `static_type_in`/`static_binary_type` like every
-/// other operator.
-fn plus_result(left: LiteralValueKind, right: LiteralValueKind) -> Option<LiteralValueKind> {
-    use LiteralValueKind::*;
-    match (left, right) {
-        // `+` with null propagates null at runtime — the pair stays
-        // runtime-decided, the module's convention for every null.
-        (Null, _) | (_, Null) => None,
-        // A container operand makes the sum an append/merge the static
-        // rule cannot rank.
-        (List, _) | (_, List) | (Map, _) | (_, Map) => None,
-        (String, _) | (_, String) => Some(String),
-        _ => numeric_result(left, right),
-    }
-}
-
-/// The one arithmetic-operator result policy: `+` takes the
-/// concatenation/append classification, `^` always Float, every other
-/// operator the numeric promotion — with the numeric precondition
-/// [`numeric_result`] owns.
-fn arithmetic_result(
-    op: &str,
-    left: LiteralValueKind,
-    right: LiteralValueKind,
-) -> Option<LiteralValueKind> {
-    if op == "+" {
-        return plus_result(left, right);
-    }
-    if op == "^" {
-        return numeric_result(left, right).map(|_| LiteralValueKind::Float);
-    }
-    numeric_result(left, right)
-}
-
-/// The result type of a binary operator over statically-typed operands, or
-/// `None` when it is not decided (a non-numeric operand of an arithmetic
-/// operator, an unknown operator, an operand of unknown type).
-fn static_binary_type(
-    op: &str,
-    left: &Expr,
-    right: &Expr,
-    env: &impl Fn(&relate_names::SmallName) -> Option<LiteralValueKind>,
-) -> Option<LiteralValueKind> {
-    match op {
-        _ if is_boolean_operator(op) => Some(LiteralValueKind::Boolean),
-        _ if is_arithmetic_op(op) => {
-            let left = static_type_in(left, env)?;
-            let right = static_type_in(right, env)?;
-            arithmetic_result(op, left, right)
-        }
-        _ => None,
-    }
+/// The unary plus operator (`+`): the [`is_negate_operator`] sibling —
+/// the pair is the module's sign vocabulary, so the value fold's two
+/// guards and the type resolver's sign arm read the lexicon instead of
+/// re-deriving a spelling inline.
+pub(super) fn is_unary_plus_operator(op: &str) -> bool {
+    op == "+"
 }
 
 /// A constant operand's fold outcome. `Map` is a map literal: its *type* is
@@ -584,9 +551,9 @@ pub(super) enum FoldedConstant {
 /// anywhere in a constant list is reported as [`FoldedConstant::Map`], so it
 /// cannot slip past both the fold and the type check.
 pub(super) fn constant_value(expr: &Expr) -> Option<FoldedConstant> {
-    match unparen(expr) {
-        Expr::Map(_) => Some(FoldedConstant::Map),
-        Expr::List(items) => {
+    match &unparen(expr).kind {
+        ExprKind::Map(_) => Some(FoldedConstant::Map),
+        ExprKind::List(items) => {
             let mut values = Vec::with_capacity(items.len());
             for item in items {
                 match constant_value(item)? {
@@ -596,7 +563,7 @@ pub(super) fn constant_value(expr: &Expr) -> Option<FoldedConstant> {
             }
             Value::checked_list(values).ok().map(FoldedConstant::Value)
         }
-        Expr::Binary(binary) => match (
+        ExprKind::Binary(binary) => match (
             constant_value(&binary.left)?,
             constant_value(&binary.right)?,
         ) {
@@ -607,7 +574,7 @@ pub(super) fn constant_value(expr: &Expr) -> Option<FoldedConstant> {
             // operand of this module's contract; the runtime decides it.
             _ => None,
         },
-        other => static_value(other).map(FoldedConstant::Value),
+        _ => static_value(unparen(expr)).map(FoldedConstant::Value),
     }
 }
 
@@ -627,5 +594,36 @@ pub(super) fn constant_binary(op: &str, left: Value, right: Value) -> Option<Val
         ("-", Value::Float(a), Value::Float(b)) => Some(Value::Float(a - b)),
         ("*", Value::Float(a), Value::Float(b)) => Some(Value::Float(a * b)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::tree::tests::return_expr_of;
+
+    /// The recognizer owns the paren transparency: a parenthesised
+    /// construction answers exactly like its bare twin, and the
+    /// graph-reading projection excludes the list comprehension.
+    #[test]
+    fn the_list_construction_recognizer_is_paren_transparent() {
+        for (query, reads_graph) in [
+            ("RETURN COLLECT { MATCH (m) RETURN m } AS c", true),
+            ("RETURN (COLLECT { MATCH (m) RETURN m }) AS c", true),
+            ("RETURN ([(n)-->(m) | m]) AS c", true),
+            ("RETURN ([x IN [1] | x]) AS c", false),
+            ("RETURN [1] AS c", false),
+        ] {
+            let expr = return_expr_of(query);
+            assert_eq!(
+                is_graph_reading_construction(&expr),
+                reads_graph,
+                "`{query}`"
+            );
+        }
+        assert!(matches!(
+            list_construction(&return_expr_of("RETURN ([x IN [1] | x]) AS c")),
+            Some(ListConstruction::Comprehension)
+        ));
     }
 }

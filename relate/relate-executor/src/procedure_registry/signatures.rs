@@ -87,6 +87,33 @@ pub static BUILTIN_PROCEDURE_SIGNATURES: &[ProcSignature] = &[
     // test in `procedure_registry`'s tests; engine classification
     // (`writes`, `executable`, `listed`) lives in these rows alone. The
     // seed set answers neo4j-graphrag's writer (relatedb/relate#862).
+    ProcSignature::read("apoc.algo.dijkstra")
+        .described("Computes the weighted shortest path between startNode and endNode over relationships matching relTypesAndDirections using non-negative numeric edge weights from weightPropertyName (with optional defaultWeight when the property is missing).")
+        .args(&[
+            ProcArgMeta::described("startNode", "The source node of the weighted shortest path.", "NODE"),
+            ProcArgMeta::described("endNode", "The target node of the weighted shortest path.", "NODE"),
+            ProcArgMeta::described(
+                "relTypesAndDirections",
+                "Pipe-separated relationship type and direction filters (e.g. 'ROAD>', '<RAIL', 'KNOWS', or '' for any).",
+                "STRING",
+            ),
+            ProcArgMeta::described(
+                "weightPropertyName",
+                "Relationship property holding the non-negative numeric edge weight.",
+                "STRING",
+            ),
+            ProcArgMeta::with_default(
+                "defaultWeight",
+                "Optional fallback weight when weightPropertyName is absent; null or NaN skips unweighted edges.",
+                "FLOAT",
+                "null",
+            ),
+        ])
+        .returns(&[
+            ProcArgMeta::described("path", "The minimum-weight path from startNode to endNode.", "PATH"),
+            ProcArgMeta::described("weight", "The total accumulated weight along path.", "FLOAT"),
+        ])
+        .rows(RowProducer::ApocAlgoDijkstra),
     ProcSignature::write("apoc.create.addLabels")
         .described("Compatibility (ADR-0699): adds the labels through Cypher's dynamic labels — `SET nodes:$(labels)`.")
         .writes()
@@ -301,8 +328,12 @@ pub static BUILTIN_PROCEDURE_SIGNATURES: &[ProcSignature] = &[
             ProcArgMeta::described("constraintsDropped", "Number of constraints dropped.", "INTEGER"),
             ProcArgMeta::described(
                 "skipped",
-                "Ontology parts without a graph type equivalent, not applied.",
-                "LIST<STRING>",
+                "Ontology parts without a graph type equivalent, not applied. Each entry is a map with \
+                 the keys `element` (the ontology entry id), `property` (the property id within the \
+                 element, null for element-level reports), `kind` (one of NOT_REPRESENTABLE_TYPE, \
+                 NO_EQUIVALENT, EMPTY_ELEMENT, AMBIGUOUS_RELATIONSHIP_TYPE) and `message` (the \
+                 human-readable report).",
+                "LIST<MAP<STRING, ANY>>",
             ),
         ]),
     ProcSignature::schema("db.ontology.drop")

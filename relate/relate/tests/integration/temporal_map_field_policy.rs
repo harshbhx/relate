@@ -161,27 +161,30 @@ fn a_short_zone_name_resolves_on_every_map_form() {
 /// `time`/`datetime` source; it used to fall through the reader's missing
 /// civil arm and silently default to midnight. Its date half stays
 /// unrepresentable as a `NaiveDate`, so the date reader answers the authored
-/// unreadable-source rejection.
+/// unreadable-source rejection. The nine-digit bound the literal parse caps
+/// is the widest civil year a literal can spell (REL8-2831); any year past
+/// chrono's range carries the same civil arm, so the bound's own edge
+/// exercises it.
 #[test]
 fn a_civil_datetime_source_supplies_its_time_but_not_a_date() {
     let mut c = connection();
     assert_eq!(
         scalar_one(
             &mut c,
-            "RETURN time(localdatetime('4294967397-01-01T12:30')).hour AS x",
+            "RETURN time(localdatetime('+999999999-01-01T12:30')).hour AS x",
         ),
         Value::Int(12)
     );
     assert_eq!(
         text(
             &mut c,
-            "RETURN toString(localtime({time: localdatetime('4294967397-01-01T12:30')})) AS x"
+            "RETURN toString(localtime({time: localdatetime('+999999999-01-01T12:30')})) AS x"
         ),
         "12:30:00"
     );
     let err =
-        err_text(c.query("RETURN date({date: localdatetime('4294967397-01-01T12:30')}) AS x"));
-    assert!(err.contains("Cannot get the date of: +4294967397"), "{err}");
+        err_text(c.query("RETURN date({date: localdatetime('+999999999-01-01T12:30')}) AS x"));
+    assert!(err.contains("Cannot get the date of: +999999999"), "{err}");
 }
 
 /// RB3: the epoch router reads the same non-null presence notion as every
@@ -201,14 +204,18 @@ fn a_null_epoch_field_leaves_the_component_form() {
     );
 }
 
-/// RB4: a `localtime` literal never carries an offset; its own parser says so
-/// (`cannot parse time`), instead of the kind falling through a shared guard
-/// into `unknown temporal kind localtime`.
+/// RB4: a `localtime` literal never carries an offset; its own parser says
+/// so with the local kind's unparseable-text rejection, instead of the
+/// kind falling through a shared guard into `unknown temporal kind
+/// localtime`.
 #[test]
 fn localtime_rejects_an_offset_with_its_own_parse_error() {
     let mut c = connection();
     let err = err_text(c.query("RETURN localtime('12:00+01:00') AS x"));
-    assert!(err.contains("cannot parse time"), "{err}");
+    assert!(
+        err == "syntax error: Text cannot be parsed to a LocalTime",
+        "{err}"
+    );
     assert!(!err.contains("unknown temporal kind"), "{err}");
     // The offset-carrying `time` literal still parses.
     assert_eq!(
@@ -233,7 +240,7 @@ fn a_localdatetime_literal_rejects_an_offset_or_zone() {
     ] {
         let err = err_text(c.query(&format!("RETURN {literal} AS x")));
         assert!(
-            err.contains("cannot parse localdatetime"),
+            err == "syntax error: Text cannot be parsed to a LocalDateTime",
             "{literal}: {err}"
         );
     }
@@ -348,7 +355,10 @@ fn a_second_leading_sign_in_an_offset_is_a_typed_rejection() {
     // A `--` literal tail never reaches the offset grammar: the literal
     // split declines it, so the body parse's own error answers.
     let err = err_text(c.query("RETURN datetime('2020-01-01T00:00:00--01:00') AS x"));
-    assert!(err.contains("cannot parse time"), "{err}");
+    assert!(
+        err == "syntax error: Text cannot be parsed to a DateTime",
+        "{err}"
+    );
     // The single-sign forms still construct on both the map and literal
     // spellings.
     assert_eq!(
@@ -465,7 +475,7 @@ fn a_leap_second_literal_is_rejected_with_the_reference_message() {
 /// groups at its own granularity while a finer extras field refines
 /// below them (Neo4j: `{truncate: 'millisecond', microsecond: 5}` over
 /// `.123456789` is `.123005`), and a group at or above the unit replaces
-/// the whole part (Neo4j: `{truncate: 'nanosecond', millisecond: 5}` is
+/// the whole part (Neo4j: `{truncate: 'microsecond', millisecond: 5}` is
 /// `.005`).
 #[test]
 fn subsecond_map_fields_replace_the_base_subsecond_part() {
@@ -523,7 +533,7 @@ fn subsecond_map_fields_replace_the_base_subsecond_part() {
         text(
             &mut c,
             &format!(
-                "RETURN toString(datetime.truncate('nanosecond', {dt}, {{millisecond: 5}})) AS x"
+                "RETURN toString(datetime.truncate('microsecond', {dt}, {{millisecond: 5}})) AS x"
             )
         ),
         "2020-01-01T12:30:30.005+01:00"

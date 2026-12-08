@@ -64,8 +64,8 @@ fn test_parse_call_procedure() {
 fn test_parse_exists_subquery() {
     let stmt = parse("MATCH (n) WHERE EXISTS { MATCH (n)-[:KNOWS]->() } RETURN n").unwrap();
     match &stmt.clauses[0] {
-        Clause::Match(m) => match m.where_expr.as_ref().unwrap() {
-            Expr::ExistsSubquery(_) => {}
+        Clause::Match(m) => match &m.where_expr.as_ref().unwrap().kind {
+            ExprKind::ExistsSubquery(_) => {}
             _ => panic!("expected exists subquery"),
         },
         _ => panic!("expected match"),
@@ -78,16 +78,17 @@ fn test_parse_exists_subquery_with_union() {
     // inside EXISTS/COUNT/COLLECT bodies so a UNION chain between the
     // braces parses instead of erroring on "expected RightBrace, got
     // UNION" (CIP-63 union scenarios). Uses UNION ALL with RETURN
-    // omitted in both branches -- CIP-63/66's consistency rule (see
-    // `test_parse_count_subquery_union_omission_consistency_error`)
-    // forbids a plain (distinct) UNION from omitting RETURN at all.
+    // omitted in both branches -- COUNT judges a distinct UNION's
+    // omitted arms by the allowed-conclusion list (see
+    // test_parse_count_subquery_distinct_union_arms_follow_the_conclusion_list),
+    // while EXISTS's arms are never judged.
     let stmt = parse(
         "MATCH (a) WHERE EXISTS { MATCH (a)-[:X]->(b) UNION ALL MATCH (a)<-[:Y]-(c) } RETURN a",
     )
     .unwrap();
     match &stmt.clauses[0] {
-        Clause::Match(m) => match m.where_expr.as_ref().unwrap() {
-            Expr::ExistsSubquery(esq) => {
+        Clause::Match(m) => match &m.where_expr.as_ref().unwrap().kind {
+            ExprKind::ExistsSubquery(esq) => {
                 assert!(esq.statement.union.is_some());
             }
             _ => panic!("expected exists subquery"),
@@ -101,8 +102,8 @@ fn test_parse_count_subquery_with_union() {
     let stmt = parse("RETURN COUNT { MATCH (a) RETURN a UNION ALL MATCH (b) RETURN b AS a } AS c")
         .unwrap();
     match &stmt.clauses[0] {
-        Clause::Return(r) => match &r.items[0].expr {
-            Expr::CountSubquery(csq) => {
+        Clause::Return(r) => match &r.items[0].expr.kind {
+            ExprKind::CountSubquery(csq) => {
                 let union = csq.statement.union.as_ref().expect("expected union");
                 assert!(union.all);
             }
@@ -144,12 +145,56 @@ fn test_parse_count_subquery_union_omission_consistency_error() {
 }
 
 #[test]
+fn test_parse_count_subquery_distinct_union_arms_follow_the_conclusion_list() {
+    // REL8-2678 (live 2026.10.2): inside COUNT, a distinct UNION whose
+    // branches all omit RETURN judges each branch's conclusion by the
+    // 42N71 allowed-conclusion list -- a void call without YIELD is an
+    // allowed arm conclusion (the unit form, contributing its one unit
+    // row), a MATCH is not, and the refusal names the offending clause.
+    let refusal = |query: &str| {
+        parse(query)
+            .unwrap_err()
+            .to_string()
+            .split('\n')
+            .next()
+            .unwrap_or_default()
+            .to_string()
+    };
+    assert!(
+        parse("RETURN COUNT { CALL db.awaitIndexes() UNION CALL db.awaitIndexes() } AS c").is_ok()
+    );
+    assert_eq!(
+        refusal("RETURN COUNT { MATCH (n) UNION MATCH (m) } AS c"),
+        "parse error: IncompleteQuery: Query cannot conclude with MATCH (must be a RETURN \
+         clause, a FINISH clause, an update clause, a unit subquery call, or a procedure \
+         call with no YIELD)"
+    );
+    // The refusal names the offending clause's keyword, from the one
+    // parser table: a WITH arm names WITH (the head concludes legally,
+    // so the arm is the first offender).
+    assert!(
+        refusal("RETURN COUNT { CALL db.awaitIndexes() UNION WITH 1 AS x } AS c")
+            .contains("Query cannot conclude with WITH (")
+    );
+    // `UNION ALL` joiners are never judged: omitted-RETURN arms answer
+    // their driving rows.
+    assert!(parse("RETURN COUNT { MATCH (n) UNION ALL MATCH (m) } AS c").is_ok());
+    // A distinct link anywhere in the chain puts the whole chain's arms
+    // under the judgment.
+    assert!(parse("RETURN COUNT { CALL db.awaitIndexes() UNION ALL MATCH (n) UNION CALL db.awaitIndexes() } AS c").is_err());
+    // EXISTS keeps CIP-63's unrestricted omitted-RETURN unions: its arms
+    // are never judged (the reference's judgment of EXISTS arms is not
+    // live-pinned, so the flag stays the one decision point).
+    assert!(parse("RETURN EXISTS { MATCH (n) UNION MATCH (m) } AS e").is_ok());
+}
+
+#[test]
 fn test_parse_collect_subquery_basic() {
     let stmt =
         parse("MATCH (p) RETURN COLLECT { MATCH (p)-[:F]->(f) RETURN f.name } AS xs").unwrap();
     match &stmt.clauses[1] {
-        Clause::Return(r) => match &r.items[0].expr {
-            Expr::CollectSubquery(csq) => {
+        Clause::Return(r) => match &r.items[0].expr.kind {
+            ExprKind::CollectSubquery(csq) => {
                 assert_eq!(csq.statement.clauses.len(), 2);
             }
             _ => panic!("expected collect subquery"),
@@ -165,8 +210,8 @@ fn test_parse_collect_subquery_with_union() {
     )
     .unwrap();
     match &stmt.clauses[0] {
-        Clause::Return(r) => match &r.items[0].expr {
-            Expr::CollectSubquery(csq) => {
+        Clause::Return(r) => match &r.items[0].expr.kind {
+            ExprKind::CollectSubquery(csq) => {
                 assert!(csq.statement.union.is_some());
             }
             _ => panic!("expected collect subquery"),
@@ -206,8 +251,10 @@ fn test_parse_collect_as_a_function_call_still_works() {
     // now that COLLECT is a keyword token.
     let stmt = parse("MATCH (n) RETURN collect(n.name) AS names").unwrap();
     match &stmt.clauses[1] {
-        Clause::Return(r) => match &r.items[0].expr {
-            Expr::FunctionCall(fc) => assert_eq!(fc.name.with_str(str::to_lowercase), "collect"),
+        Clause::Return(r) => match &r.items[0].expr.kind {
+            ExprKind::FunctionCall(fc) => {
+                assert_eq!(fc.name.with_str(str::to_lowercase), "collect")
+            }
             _ => panic!("expected function call"),
         },
         _ => panic!("expected return"),
@@ -218,8 +265,8 @@ fn test_parse_collect_as_a_function_call_still_works() {
 fn test_parse_exists_simple_pattern() {
     let stmt = parse("MATCH (n) WHERE EXISTS { (n)-->() } RETURN n").unwrap();
     match &stmt.clauses[0] {
-        Clause::Match(m) => match m.where_expr.as_ref().unwrap() {
-            Expr::ExistsSubquery(e) => {
+        Clause::Match(m) => match &m.where_expr.as_ref().unwrap().kind {
+            ExprKind::ExistsSubquery(e) => {
                 assert_eq!(e.statement.clauses.len(), 1);
             }
             _ => panic!("expected exists subquery"),
@@ -307,7 +354,7 @@ fn test_in_transactions_basic_forms() {
         .expect("IN TRANSACTIONS");
     assert_eq!(
         cit.batch_size,
-        Some(Expr::Literal(LiteralValue::Integer(5)))
+        Some(Expr::unspanned(ExprKind::Literal(LiteralValue::Integer(5))))
     );
     assert!(parse("CALL { RETURN 1 AS x } IN TRANSACTIONS OF 1 ROW RETURN x").is_ok());
     // A parameter batch size.
@@ -323,7 +370,7 @@ fn test_in_transactions_concurrency_forms() {
         ),
         (
             "CALL { RETURN 1 AS x } IN 2 CONCURRENT TRANSACTIONS RETURN x",
-            Concurrency::Value(Expr::Literal(LiteralValue::Integer(2))),
+            Concurrency::Value(Expr::unspanned(ExprKind::Literal(LiteralValue::Integer(2)))),
         ),
     ];
     for (q, want) in cases {
@@ -357,12 +404,12 @@ fn test_in_transactions_disjoint_by_forms() {
             .expect("IN TRANSACTIONS")
             .disjoint,
         Some(DisjointBy::Expressions(vec![
-            Expr::Variable("i".into()),
-            Expr::Binary(Box::new(BinaryExpr {
-                left: Expr::Variable("i".into()),
+            Expr::unspanned(ExprKind::Variable("i".into())),
+            Expr::unspanned(ExprKind::Binary(Box::new(BinaryExpr {
+                left: Expr::unspanned(ExprKind::Variable("i".into())),
                 op: PLUS,
-                right: Expr::Literal(LiteralValue::Integer(1)),
-            })),
+                right: Expr::unspanned(ExprKind::Literal(LiteralValue::Integer(1))),
+            }))),
         ]))
     );
     for (q, want) in [
@@ -422,7 +469,7 @@ fn test_in_transactions_on_error_forms() {
         (
             "CALL { RETURN 1 AS x } IN TRANSACTIONS ON ERROR RETRY FOR 2 SECONDS THEN BREAK RETURN x",
             OnErrorMode::Retry {
-                duration: Some(Expr::Literal(LiteralValue::Integer(2))),
+                duration: Some(Expr::unspanned(ExprKind::Literal(LiteralValue::Integer(2)))),
                 fallback: RetryFallback::Break,
             },
         ),
@@ -430,7 +477,7 @@ fn test_in_transactions_on_error_forms() {
         (
             "CALL { RETURN 1 AS x } IN TRANSACTIONS ON ERROR RETRY 1 SECOND RETURN x",
             OnErrorMode::Retry {
-                duration: Some(Expr::Literal(LiteralValue::Integer(1))),
+                duration: Some(Expr::unspanned(ExprKind::Literal(LiteralValue::Integer(1)))),
                 fallback: RetryFallback::Fail,
             },
         ),
@@ -474,16 +521,16 @@ fn test_in_transactions_all_clauses_together() {
         .expect("IN TRANSACTIONS");
     assert_eq!(
         cit.concurrency,
-        Concurrency::Value(Expr::Literal(LiteralValue::Integer(2)))
+        Concurrency::Value(Expr::unspanned(ExprKind::Literal(LiteralValue::Integer(2))))
     );
     assert_eq!(
         cit.batch_size,
-        Some(Expr::Literal(LiteralValue::Integer(3)))
+        Some(Expr::unspanned(ExprKind::Literal(LiteralValue::Integer(3))))
     );
     assert_eq!(
         cit.on_error,
         OnErrorMode::Retry {
-            duration: Some(Expr::Literal(LiteralValue::Integer(1))),
+            duration: Some(Expr::unspanned(ExprKind::Literal(LiteralValue::Integer(1)))),
             fallback: RetryFallback::Continue,
         }
     );

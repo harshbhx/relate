@@ -7,8 +7,13 @@ loads the snapshot and WAL once, rejects writes and `.checkpoint`, and does
 not rewrite the files. On a native directory it can sit beside the process
 that is writing. A `.rl` file can be opened `--read-only` only while no
 writer has it open. `:memory:` with `--read-only` rejects writes and creates
-nothing. `--read-only=live` (the former `--follow`) is native directories
-only (refused for `.rl` and `:memory:`): it keeps applying new WAL frames
+nothing. Unbootstrapped markdown vaults (directories with `.md` files or a
+committed ontology, or any existing directory with `--snapshot-format
+markdown`) also open directly into memory under `--read-only`, `--load`,
+`clone`, and `serve --read-only` with zero disk mutations (ADR-0807).
+`--read-only=live` (the former `--follow`) is native directories
+only (refused for `.rl`, `:memory:`, and unbootstrapped markdown vaults
+because no WAL exists): it keeps applying new WAL frames
 and reloads if a checkpoint leaves a gap. The value is attached-form only
 (`--read-only live` is a usage error), and the flag is once-only.
 
@@ -39,11 +44,15 @@ transaction. `--read-only` is the fence for that.
   description naming the sources that enabled it). Live gates:
   `local-callables` (`DEFINE PROCEDURE`/`DEFINE FUNCTION`),
   `mixed-label-syntax` (colon-conjunction, GQL label symbols and
-  `IS` may mix within a clause's label expressions — ADR-0456), and
+  `IS` may mix within a clause's label expressions — ADR-0456),
+  `coll-zip` (the `coll.zip` function, ADR-0497's name gate — while
+  off the name is the ordinary unknown-function rejection with no
+  `SHOW FUNCTIONS` row), `gql-value` (`VALUE x = 1, y = 2` constant
+  bindings at the head of a statement block, ADR-0811), and
   `ontology` — the four `db.ontology.*` procedures (ADR-0378); while it is
   disabled they fail with
   `preview feature 'ontology' is not enabled`, `SHOW PROCEDURES` omits
-  them, and `dbms.listCapabilities` lists no `ontology.supported.version`
+  them, and `dbms.listCapabilities` lists no `ontology.supported_version`
   row (ADR-0741).
 - The engine caps the live graph and indexes with
   `RELATE_LOGICAL_GRAPH_SIZE_LIMIT` / `--logical-graph-size-limit`
@@ -120,7 +129,7 @@ MATCH (n) RETURN count(n);                 -- verify inside the transaction
 - The note is the engine's effect record: a catalog change (`ALTER DATABASE …`,
   `CREATE GRAPH TYPE`, `CALL db.ontology.set/drop`) applies without moving a
   mutation counter and prints nothing, and neither does a read the planner
-  classifies as a write (`CALL { … }` with a read-only body, `LOAD CSV …
+  classifies as a write (`CALL { … } IN TRANSACTIONS` with a read-only body, `LOAD CSV …
   RETURN`). A write inside a `CALL { … }` body or an untaken `WHEN` branch is
   an attempt even when the body never runs, so it reports; a change the engine
   rolled back (a failed batch under `IN TRANSACTIONS … ON ERROR CONTINUE`) is

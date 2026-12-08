@@ -1,16 +1,51 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
-use std::panic::catch_unwind;
 
 use super::clock::now_dt;
 use super::construct::date_from_week;
-use super::test_support::{component_map, EPOCH_REF_MILLIS, EPOCH_REF_SECONDS};
+use super::test_support::{
+    assert_each_errs_without_unwinding, component_map, EPOCH_REF_MILLIS, EPOCH_REF_SECONDS,
+};
 use super::*;
 
 #[test]
 fn week_date() {
     let d = date_from_week(1816, 1, Weekday::Mon).unwrap();
     assert_eq!(d.format("%Y-%m-%d").to_string(), "1816-01-01");
+}
+
+/// The kind's UPPER wire spelling and its inverse are one table: the
+/// inventory walks every kind, every kind's `wire_name` round-trips
+/// through `from_wire_name`, and no other string parses — the
+/// `valueType()` wire vocabulary the catalogue's temporal rows declare
+/// and `value_type_name` renders has the one home the spellings table
+/// gives it (REL8-2761's drift-test reader included).
+#[test]
+fn the_wire_name_round_trips_every_kind() {
+    assert_eq!(EVERY_KIND.len(), 6);
+    for kind in EVERY_KIND {
+        assert_eq!(
+            TemporalKind::from_wire_name(kind.wire_name()),
+            Some(kind),
+            "{}'s wire name must round-trip",
+            kind.wire_name()
+        );
+    }
+    // Not wire spellings: the lowercase call name, the CamelCase
+    // sentence name, a padded or lowered wire name, the catalogue's
+    // non-temporal cells.
+    for other in [
+        "date",
+        "Date",
+        "date ",
+        "zoned datetime",
+        "ANY",
+        "LIST<ANY>",
+        "INTEGER | FLOAT | DURATION",
+        "",
+    ] {
+        assert_eq!(TemporalKind::from_wire_name(other), None, "{other:?}");
+    }
 }
 
 #[test]
@@ -60,8 +95,11 @@ fn truncate_time_preserves_leap_second_encoding() {
         }
     );
     assert_eq!(
-        truncate(ClockKind::Time, "nanosecond", &leap, None).unwrap(),
-        leap
+        truncate(ClockKind::Time, "microsecond", &leap, None).unwrap(),
+        Temporal::Time {
+            time: NaiveTime::from_hms_nano_opt(23, 59, 59, 1_234_567_000).unwrap(),
+            offset: 0,
+        }
     );
 }
 
@@ -70,10 +108,10 @@ fn truncate_time_preserves_leap_second_encoding() {
 /// them, and a group at or above the unit replaces the whole part. The
 /// reference engine merges the finer groups into the truncated value and
 /// drops them from the map before its one-step sub-second assignment runs
-/// (live Neo4j 2026.11 over `2020-01-01T12:30:30.123456789+01:00`:
+/// (live Neo4j 2026.10.2 over `2020-01-01T12:30:30.123456789+01:00`:
 /// `{truncate: 'millisecond', microsecond: 5}` answers `.123005` — the
 /// truncated milliseconds kept — while `{truncate: 'microsecond',
-/// microsecond: 5}` answers `.000005` and `{truncate: 'nanosecond',
+/// microsecond: 5}` answers `.000005` and `{truncate: 'microsecond',
 /// millisecond: 5}` answers `.005`, the group replacing the whole part).
 #[test]
 fn truncation_subsecond_extras_merge_below_the_unit() {
@@ -104,8 +142,8 @@ fn truncation_subsecond_extras_merge_below_the_unit() {
         "2020-01-01T12:30:30.123456002+01:00"
     );
     // A group at or above the unit replaces the whole part — an extras
-    // `millisecond` under `millisecond`, an extras `microsecond` under
-    // `microsecond`, and any group under `nanosecond`.
+    // `millisecond` under `millisecond`, an extras `microsecond` or
+    // `millisecond` under `microsecond`.
     assert_eq!(
         trunc("millisecond", &[("millisecond", Value::Int(7))]),
         "2020-01-01T12:30:30.007+01:00"
@@ -115,7 +153,7 @@ fn truncation_subsecond_extras_merge_below_the_unit() {
         "2020-01-01T12:30:30.000005+01:00"
     );
     assert_eq!(
-        trunc("nanosecond", &[("millisecond", Value::Int(5))]),
+        trunc("microsecond", &[("millisecond", Value::Int(5))]),
         "2020-01-01T12:30:30.005+01:00"
     );
     // A surviving at-or-above group replaces what the merge built, too:
@@ -154,7 +192,7 @@ fn truncation_subsecond_extras_merge_below_the_unit() {
 
 #[test]
 fn duration_component_table() {
-    let d = construct_duration(Some(&Value::Map(
+    let d = construct_duration(Some(&Value::map(
         [
             ("years".into(), Value::Int(1)),
             ("months".into(), Value::Int(4)),
@@ -165,8 +203,7 @@ fn duration_component_table() {
             ("nanoseconds".into(), Value::Int(111111111)),
         ]
         .into_iter()
-        .collect::<BTreeMap<_, _>>()
-        .into(),
+        .collect::<BTreeMap<_, _>>(),
     )))
     .unwrap();
     assert_eq!(d.component("years"), Ok(Value::Int(1)));
@@ -213,7 +250,7 @@ fn datetime_timezone_and_epoch_accessors() {
 
 #[test]
 fn datetime_tostring_roundtrip_equals() {
-    let d = construct_datetime(Some(&Value::Map(
+    let d = construct_datetime(Some(&Value::map(
         [
             ("year".into(), Value::Int(1984)),
             ("month".into(), Value::Int(10)),
@@ -225,8 +262,7 @@ fn datetime_tostring_roundtrip_equals() {
             ("timezone".into(), Value::String("+01:00".into())),
         ]
         .into_iter()
-        .collect::<BTreeMap<_, _>>()
-        .into(),
+        .collect::<BTreeMap<_, _>>(),
     )))
     .unwrap();
     assert_eq!(d.iso_string(), "1984-10-11T12:31:14.645876123+01:00");
@@ -281,22 +317,20 @@ fn full_seconds_string_always_emits_the_seconds_field() {
 
 #[test]
 fn truncate_week_day_of_week() {
-    let d = construct_date(Some(&Value::Map(
+    let d = construct_date(Some(&Value::map(
         [
             ("year".into(), Value::Int(1984)),
             ("month".into(), Value::Int(10)),
             ("day".into(), Value::Int(11)),
         ]
         .into_iter()
-        .collect::<BTreeMap<_, _>>()
-        .into(),
+        .collect::<BTreeMap<_, _>>(),
     )))
     .unwrap();
-    let extra = Value::Map(
+    let extra = Value::map(
         [("dayOfWeek".into(), Value::Int(2))]
             .into_iter()
-            .collect::<BTreeMap<_, _>>()
-            .into(),
+            .collect::<BTreeMap<_, _>>(),
     );
     let out = truncate(ClockKind::Date, "week", &d, Some(&extra)).unwrap();
     assert_eq!(out.iso_string(), "1984-10-09");
@@ -344,14 +378,12 @@ fn parse_pattern_never_panics_on_malformed_input() {
         ("date", "2015W5\u{e5}5", "yyyy"),
         ("date", "not-a-date", "yyyy"),
     ];
-    for &(kind, value, pattern) in cases {
-        let outcome = catch_unwind(|| parse_pattern(kind, value, pattern))
-            .unwrap_or_else(|_| panic!("parse_pattern({kind:?}, {value:?}, {pattern:?}) panicked"));
-        assert!(
-            outcome.is_err(),
-            "parse_pattern({kind:?}, {value:?}, {pattern:?}) must fail, got {outcome:?}"
-        );
-    }
+    assert_each_errs_without_unwinding(cases.iter().map(|&(kind, value, pattern)| {
+        (
+            format!("parse_pattern({kind:?}, {value:?}, {pattern:?})"),
+            move || parse_pattern(kind, value, pattern),
+        )
+    }));
 }
 
 /// `timestamp()` must read the pinned statement instant, not the wall clock:

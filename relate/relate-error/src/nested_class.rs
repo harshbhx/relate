@@ -105,8 +105,32 @@ const GQLSTATUS_NOT_SYSTEM_DATABASE: &str = "51N28";
 const GQLSTATUS_INCOMPATIBLE_CONDITIONAL: &str = "42N3A";
 
 /// A statement execution failure (live's `Statement.ExecutionFailed`); the
-/// element-id format rejections carry it.
-const GQLSTATUS_EXECUTION_FAILED: &str = "50N00";
+/// element-id format rejections and the unsupported temporal truncation
+/// unit carry it.
+pub(crate) const GQLSTATUS_EXECUTION_FAILED: &str = "50N00";
+
+/// The GQLSTATUS of the typed temporal truncation unit-vs-kind
+/// condition ([`relate_core::Error::TruncationUnit`] under
+/// [`relate_core::TruncationCondition::TooSmall`], live's
+/// `UnsupportedTemporalUnitException` family, the `invalid date, time,
+/// or datetime function field name` data exception): live Neo4j
+/// Enterprise 2026.10.1 reports `22G05` with the description `error:
+/// data exception - invalid date, time, or datetime function field
+/// name` for `Unit too small for truncation: <Unit>` and `Cannot
+/// truncate <value> to date time with a time based unit.` (probed
+/// 2026-12-04). The typed condition's code lives here, one module apart
+/// from the classification table that reads it, beside the other
+/// documented condition codes.
+pub(crate) const GQLSTATUS_TRUNCATION_UNIT_TOO_SMALL: &str = "22G05";
+
+/// The GQLSTATUS of the typed temporal truncation too-large condition
+/// ([`relate_core::Error::TruncationUnit`] under
+/// [`relate_core::TruncationCondition::TooLarge`]): a truncation unit
+/// coarser than a time-of-day kind carries — live Neo4j Enterprise
+/// 2026.10.1 reports the generic data exception `22000` (`error: data
+/// exception`) for `Unit is too large to be used for truncation`
+/// (probed 2026-12-04).
+pub(crate) const GQLSTATUS_TRUNCATION_UNIT_TOO_LARGE: &str = "22000";
 
 /// Generates [`NestedErrorClass`], its [`NestedErrorClass::ALL`] roster
 /// and its [`as_str`](NestedErrorClass::as_str) spelling from the one
@@ -183,7 +207,8 @@ nested_error_classes! {
     DatabaseNotFound,
     /// A transaction-state failure (`TransactionError:`).
     TransactionError,
-    // The schema/DDL condition tokens. They name a failure kind whose
+    // The condition tokens — the schema/DDL conditions first, then the
+    // statement and execution conditions. They name a failure kind whose
     // documented GQLSTATUS differs from its openCypher class; unlike the
     // eleven class tokens above they are not part of the bindings' class
     // vocabulary (see [`Self::binding_class`]).
@@ -218,6 +243,9 @@ nested_error_classes! {
     IncompatibleConditionalQuery,
     /// An element id whose format cannot be resolved (`50N00`).
     ElementIdUnexpectedFormat,
+    /// A temporal truncation unit outside the reference vocabulary
+    /// (`50N00`, live's `Unsupported unit: <name>`).
+    UnsupportedTemporalUnit,
 }
 
 /// One nested class's wire-code row — the one per-class table every
@@ -236,9 +264,10 @@ enum ClassRow {
         own_code: &'static str,
         gql_status: &'static str,
     },
-    /// A schema/DDL **condition token**: no binding class of its own (the
-    /// bindings keep the class they had before the condition had a
-    /// token), no own code, the condition's documented GQLSTATUS.
+    /// A **condition token** (a schema/DDL, statement or execution
+    /// condition): no binding class of its own (the bindings keep the
+    /// class they had before the condition had a token), no own code, the
+    /// condition's documented GQLSTATUS.
     Condition(&'static str),
 }
 
@@ -279,8 +308,7 @@ impl NestedErrorClass {
             },
             DatabaseNotFound => ClassRow::Token(GQLSTATUS_DATABASE_NOT_FOUND),
             TransactionError => ClassRow::Token(GQLSTATUS_GENERAL),
-            // The schema/DDL condition tokens, each with its documented
-            // GQLSTATUS.
+            // The condition tokens, each with its documented GQLSTATUS.
             ConstraintAlreadyExists => ClassRow::Condition(GQLSTATUS_CONSTRAINT_DUPLICATED_NAME),
             EquivalentConstraintAlreadyExists => {
                 ClassRow::Condition(GQLSTATUS_CONSTRAINT_EQUIVALENT)
@@ -300,12 +328,14 @@ impl NestedErrorClass {
             IndexStillPopulating => ClassRow::Condition(GQLSTATUS_INDEX_STILL_POPULATING),
             SystemDatabaseRequired => ClassRow::Condition(GQLSTATUS_NOT_SYSTEM_DATABASE),
             IncompatibleConditionalQuery => ClassRow::Condition(GQLSTATUS_INCOMPATIBLE_CONDITIONAL),
-            ElementIdUnexpectedFormat => ClassRow::Condition(GQLSTATUS_EXECUTION_FAILED),
+            ElementIdUnexpectedFormat | UnsupportedTemporalUnit => {
+                ClassRow::Condition(GQLSTATUS_EXECUTION_FAILED)
+            }
         }
     }
 
     /// The openCypher class the language bindings report for this token, or
-    /// `None` for a schema/DDL condition token — those are classified for
+    /// `None` for a condition token — those are classified for
     /// their GQLSTATUS while the bindings keep the class they had before
     /// the condition had a token (a `Syntax` payload's `SyntaxError`, a
     /// `Semantic`/`Execution` payload's `SemanticError`).

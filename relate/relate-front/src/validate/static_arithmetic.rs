@@ -4,17 +4,51 @@
 //! non-numeric, and the binder-aware search for an operator applied directly
 //! to a bare variable (shared with the `reduce()` rule in
 //! [`super::static_reduce`]). The operator dispatcher in
-//! [`super::static_types`] calls the decision.
+//! [`super::static_types`] calls the decision. The per-node arithmetic
+//! operand rule's guarded entry ([`reject_arithmetic_node`]) lives here
+//! too; the scope-ordered pass calls it at every expression node.
 
 use relate_core::LiteralValueKind;
 use relate_error::{EngineError, ErrorKind};
 use relate_names::SmallName;
-use relate_parser::{Expr, QuantifierExpr};
+use relate_parser::{Expr, ExprKind, QuantifierExpr};
 
+use crate::agg::contains_misshapen_aggregate;
 use crate::ast::collect::{walk_expr_scoped, BinderStack, ScopedExprVisitor};
 use crate::ast::tree::unparen;
 
+use super::aggregation::AggregateOperands;
 use super::static_literal::{is_arithmetic_op, non_numeric_leaf_class, static_list_element_kinds};
+use super::static_result::{arithmetic_node_mismatch, TypeEnv};
+
+/// One expression node's arithmetic operand rule, wherever the node sits
+/// ([`arithmetic_node_mismatch`]): a decided operand no valid pair admits
+/// is the compile-time type mismatch the reference reports during
+/// semantic analysis, so `WITH 'a' AS s RETURN s * 9223372036854775807 *
+/// 2` names the string before the overflowing literal pair can run.
+/// A node holding an aggregate defers in every position the
+/// aggregation-placement rules own; a projection item
+/// ([`AggregateOperands::Typed`]) types its aggregates' returns, as the
+/// reference does (`RETURN collect(1) * 2` names `List<Integer>`,
+/// ADR-0789), unless an aggregate there breaks its own arity contract —
+/// that call's arity rejection is the reference's first answer.
+/// No preview-name guard: the only caller, the scope-ordered pass, runs
+/// after the function-admission gate has already refused a closed gated
+/// name.
+pub(super) fn reject_arithmetic_node(
+    expr: &Expr,
+    env: TypeEnv<'_>,
+    aggregates: AggregateOperands,
+) -> Result<(), EngineError> {
+    let defers = aggregates.defers_to_placements(expr) || contains_misshapen_aggregate(expr);
+    if defers {
+        return Ok(());
+    }
+    match arithmetic_node_mismatch(expr, env) {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
 
 /// The arithmetic operators that raise a type error for *every* non-numeric,
 /// non-null operand. `+` is deliberately excluded from the
@@ -27,7 +61,7 @@ fn is_failing_arithmetic_op(op: &str) -> bool {
 }
 
 /// True if `list`, ignoring wrapping parentheses, is a non-empty list *literal*
-/// (`Expr::List`) whose every element is a statically-typed, non-null,
+/// (`ExprKind::List`) whose every element is a statically-typed, non-null,
 /// NON-NUMERIC literal (STRING / BOOLEAN / nested LIST / MAP). When this holds,
 /// a quantifier binding a variable to the list's elements gives that variable a
 /// value on which the [`is_failing_arithmetic_op`] operators must raise, and
@@ -88,7 +122,7 @@ fn non_empty_all_non_numeric(classes: impl IntoIterator<Item = Option<LiteralVal
 /// True if `e`, ignoring wrapping parentheses, is exactly the bare variable
 /// `var`.
 pub(super) fn expr_is_bare_var(e: &Expr, var: &SmallName) -> bool {
-    matches!(unparen(e), Expr::Variable(v) if v == var)
+    matches!(&unparen(e).kind, ExprKind::Variable(v) if v == var)
 }
 
 /// True if `expr` applies an operator `is_op` accepts *directly* to the bare
@@ -114,7 +148,7 @@ pub(super) fn applies_arithmetic_to_var(expr: &Expr, var: &str, is_op: fn(&str) 
     }
     impl ScopedExprVisitor for ArithVarSearch<'_> {
         fn enter_expr(&mut self, expr: &Expr) -> Result<(), EngineError> {
-            if let Expr::Binary(b) = expr {
+            if let ExprKind::Binary(b) = &expr.kind {
                 if (self.is_op)(b.op)
                     && !self.binders.shadows(self.var)
                     && (expr_is_bare_var(&b.left, self.var) || expr_is_bare_var(&b.right, self.var))

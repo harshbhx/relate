@@ -56,6 +56,15 @@ const result = conn.query("RETURN 1 AS n");
 and checkpoints (ADR-0136) — a missing store is an error. Omitting the
 options keeps the writable open, which creates a missing store at open.
 
+**Choosing a store form (ADR-0136).** A native **directory** store admits
+one writer plus any number of `{ readOnly: true }` readers in other
+processes. A single-file **`.rl`** bundle admits one process at a time: a
+read-only open beside a live writer throws a `RelateError` with
+`stage: "internal"`, `kind: "StorageError"`, `retryable: false` and the
+engine's `message` (`storage locked: <path>`), and succeeds only once the
+writer closes. Use a directory store when an inspection command must read
+the store while an application holds it open for writing.
+
 ## Experimental storage preview (ADR-0703)
 
 The Vortex columnar property store (ADR-0665) is experimental: an
@@ -294,6 +303,23 @@ lands, and the resolved value is the same `Result`.
   a per-connection queue; distinct connections run concurrently. Every
   synchronous call on a connection while an async query is in flight on
   it refuses with `SyncRefusalError` instead of breaking the contract.
+
+## Statement classification (ADR-0773)
+
+`classify(cypher, params?)` (and the template-tag form, and the
+Promise-returning `classifyAsync`) plans a statement **without executing
+it** and resolves to the `EXPLAIN` run's `Result`: `queryType` (the
+plan-derived classification), `plan` and `notifications` populated, no
+rows. The statement is classified **as sent** — no `EXPLAIN` keyword is
+wrapped around the caller's text, so a syntax error throws the same
+`RelateError` text `query` reports for it, caret at the caller's own
+column. `params` binds exactly as `query`'s, so the plan is the run's.
+Nothing executes under any preamble: `classify("PROFILE CREATE (n)")`
+answers `queryType === "w"` and leaves the graph untouched. The call
+shapes, the closed-handle refusal and the async-overlap contract are
+`query`/`queryAsync`'s.
+
+See [`examples/classify.js`](examples/classify.js).
 
 ## Bookmarks (ADR-0502 §7)
 

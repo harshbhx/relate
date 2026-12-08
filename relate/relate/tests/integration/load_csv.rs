@@ -143,12 +143,21 @@ fn opt_in_is_independent_of_database_uri_and_scopes_regular_files() {
 #[test]
 fn rejects_bad_config_and_bounds_actual_bytes() {
     let dir = tempfile::tempdir().unwrap();
+    // An out-of-range typed cap fails the open naming the field — the one
+    // enforcer's authored line, the sibling knobs' shape at this seam.
     for limit in [Some(0), Some(67_108_865), Some(u64::MAX)] {
         let error = Database::open_with(":memory:", options(dir.path(), limit))
             .err()
             .unwrap();
-        assert_eq!(error, Error::semantic("LOAD CSV invalid configuration"));
+        assert_eq!(
+            error,
+            Error::semantic(
+                "invalid load_csv_max_bytes: must be between 1 and 67108864 bytes (64 MiB)"
+            )
+        );
     }
+    // A bad root keeps the generic invalid-configuration error (ADR-0081):
+    // missing, and not a directory.
     let missing = dir.path().join("absent");
     assert_eq!(
         Database::open_with(":memory:", options(&missing, None))
@@ -170,7 +179,11 @@ fn rejects_bad_config_and_bounds_actual_bytes() {
     assert_eq!(csv(&db, "exact.csv").unwrap().len(), 2);
     assert_eq!(
         csv(&db, "large.csv").unwrap_err(),
-        Error::execution("LOAD CSV file exceeds byte limit")
+        Error::execution(
+            "LOAD CSV file exceeds byte limit: the per-file cap is 5 bytes; split the \
+             file, raise it with --load-csv-max-bytes or RELATE_LOAD_CSV_MAX_BYTES \
+             (up to 64 MiB), or build a new store with relate import"
+        )
     );
     fs::write(dir.path().join("invalid.csv"), [0xff]).unwrap();
     assert_unavailable(&db, "invalid.csv");
@@ -194,7 +207,11 @@ fn rejects_bad_config_and_bounds_actual_bytes() {
     let default_cap = Database::open_with(":memory:", options(dir.path(), None)).unwrap();
     assert_eq!(
         csv(&default_cap, "default-too-large.csv").unwrap_err(),
-        Error::execution("LOAD CSV file exceeds byte limit")
+        Error::execution(
+            "LOAD CSV file exceeds byte limit: the per-file cap is 8 MiB (8388608 bytes); \
+             split the file, raise it with --load-csv-max-bytes or RELATE_LOAD_CSV_MAX_BYTES \
+             (up to 64 MiB), or build a new store with relate import"
+        )
     );
 }
 
@@ -203,16 +220,33 @@ fn invalid_csv_options_do_not_create_persistent_storage() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("csv");
     fs::create_dir(&root).unwrap();
-    for (name, configured_root, limit) in [
-        ("bad-limit", root.clone(), Some(0)),
-        ("bad-root.rl", root.join("missing"), None),
-        ("bad-ceiling", root.clone(), Some(u64::MAX)),
+    // The typed cap's out-of-range refusal names the field; a bad root
+    // keeps the generic invalid-configuration error (ADR-0081).
+    for (name, configured_root, limit, expected) in [
+        (
+            "bad-limit",
+            root.clone(),
+            Some(0),
+            "invalid load_csv_max_bytes: must be between 1 and 67108864 bytes (64 MiB)",
+        ),
+        (
+            "bad-root.rl",
+            root.join("missing"),
+            None,
+            "LOAD CSV invalid configuration",
+        ),
+        (
+            "bad-ceiling",
+            root.clone(),
+            Some(u64::MAX),
+            "invalid load_csv_max_bytes: must be between 1 and 67108864 bytes (64 MiB)",
+        ),
     ] {
         let uri = dir.path().join(name);
         let error = Database::open_with(uri.to_str().unwrap(), options(&configured_root, limit))
             .err()
             .unwrap();
-        assert_eq!(error, Error::semantic("LOAD CSV invalid configuration"));
+        assert_eq!(error, Error::semantic(expected), "{name}");
         assert!(!uri.exists(), "invalid CSV options created {name}");
         assert!(!uri.with_extension("wal").exists());
     }
@@ -312,6 +346,62 @@ fn in_transactions_terminal_load_csv_keeps_per_row_row_count() {
     );
 }
 
+/// A quoted field that is still open when the source ends fails the
+/// statement with Neo4j's wording and the opening quote's position — for a
+/// read and, atomically, for a write — instead of folding the rest of the
+/// file into one field; a terminated multi-line field keeps working.
+#[test]
+fn an_unterminated_quote_fails_the_statement_and_a_write_rolls_back() {
+    let dir = tempfile::tempdir().unwrap();
+    // The second data row is raw `"\""`: RFC 4180 reads the backslash
+    // literally, then an escaped quote, and the field never closes.
+    fs::write(
+        dir.path().join("bad.csv"),
+        "name,x\n'Quotes 0',\"\"\n'Quotes 1',\"\\\"\"\n'Quotes 2',\"\"\"\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("multiline.csv"),
+        "name,x\nA,\"line one\nline two\"\nB,plain\n",
+    )
+    .unwrap();
+    let db = Database::open_with(":memory:", options(dir.path(), None)).unwrap();
+    let mut conn = db.connect().unwrap();
+    let load = |tail: &str| format!("LOAD CSV WITH HEADERS FROM 'bad.csv' AS line {tail}");
+
+    for statement in [
+        load("RETURN line.x"),
+        load("CREATE (:Row {x: line.x}) RETURN count(*)"),
+        load("WITH line RETURN count(line)"),
+    ] {
+        let message = conn.query(&statement).unwrap_err().to_string();
+        assert!(
+            message.contains("Missing end quote at position 32"),
+            "{statement}: {message}"
+        );
+        assert!(!message.contains("bad.csv"), "{message}");
+    }
+    let created = conn.query("MATCH (r:Row) RETURN count(r) AS c").unwrap();
+    assert_eq!(
+        created.rows,
+        vec![vec![Value::Int(0)]],
+        "the write rolled back"
+    );
+
+    let ok = conn
+        .query(
+            "LOAD CSV WITH HEADERS FROM 'multiline.csv' AS line RETURN line.x ORDER BY line.name",
+        )
+        .unwrap();
+    assert_eq!(
+        ok.rows,
+        vec![
+            vec![Value::String("line one\nline two".into())],
+            vec![Value::String("plain".into())]
+        ]
+    );
+}
+
 /// A host fetcher with a canned answer that records the URLs it was asked for.
 #[derive(Debug)]
 struct CannedRemote {
@@ -405,7 +495,10 @@ fn host_failures_surface_as_generic_typed_errors() {
         ),
         (
             RemoteFailure::ExceededLimit,
-            "LOAD CSV file exceeds byte limit",
+            "LOAD CSV file exceeds byte limit: the per-file cap is 8 MiB (8388608 \
+             bytes); split the file, raise it with --load-csv-max-bytes or \
+             RELATE_LOAD_CSV_MAX_BYTES (up to 64 MiB), or build a new store with \
+             relate import",
         ),
     ] {
         let remote = CannedRemote::new(Err(failure));
@@ -540,4 +633,50 @@ fn a_load_csv_row_variable_is_visible_in_a_scoped_call_body() {
         )
         .unwrap_err();
     assert!(err.to_string().contains("missing"), "{err}");
+}
+
+/// A LOAD CSV row's fields are Strings, so arithmetic over one is the
+/// compile-time `Type mismatch` the reference reports during semantic
+/// analysis: the rejection arrives as a syntax error before the file is
+/// opened (a database with no LOAD CSV root would otherwise answer
+/// `file unavailable`), for the `WITH HEADERS` field read and the
+/// headerless element read; reads that convert or concatenate still run.
+#[test]
+fn arithmetic_over_a_load_csv_field_is_a_compile_time_type_mismatch() {
+    let denied = Database::open(":memory:").unwrap();
+    for query in [
+        "LOAD CSV WITH HEADERS FROM 'rows.csv' AS row \
+         MATCH (o:Order) WHERE o.OrderId = row.OrderId RETURN o, 1 / row.field1",
+        "LOAD CSV WITH HEADERS FROM 'rows.csv' AS row RETURN row.a - 1",
+        "LOAD CSV FROM 'rows.csv' AS row RETURN 1 / row[0]",
+    ] {
+        let error = denied.connect().unwrap().query(query).unwrap_err();
+        assert!(
+            matches!(&error, Error::Syntax(text) if text.contains("but was String")),
+            "{query}: {error}"
+        );
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rows.csv");
+    fs::write(&path, "n\n4\n").unwrap();
+    let db = Database::open_with(":memory:", options(dir.path(), None)).unwrap();
+    let mut conn = db.connect().unwrap();
+    let params = BTreeMap::from([("src".into(), Value::String(local_file_url(&path).into()))]);
+    for (query, expected) in [
+        (
+            "LOAD CSV WITH HEADERS FROM $src AS row RETURN toInteger(row.n) / 2 AS r",
+            Value::Int(2),
+        ),
+        (
+            "LOAD CSV WITH HEADERS FROM $src AS row RETURN row.n + 1 AS r",
+            Value::String("41".into()),
+        ),
+    ] {
+        let rows = conn
+            .query_with_params(query, params.clone())
+            .unwrap_or_else(|e| panic!("{query}: {e}"))
+            .rows;
+        assert_eq!(rows, vec![vec![expected]], "{query}");
+    }
 }

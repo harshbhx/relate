@@ -6,17 +6,67 @@ use std::ops::ControlFlow;
 use std::rc::Rc;
 
 use relate_core::{NodeId, RelId, Result};
-use relate_ir::{Direction, MatchMode};
+use relate_ir::Direction;
+use relate_names::SmallName;
 
-use crate::graph::PeerHop;
+use crate::graph::{AdjReadGuards, PeerHop, RelReadGuard};
 use crate::hash_seed::IdMap;
 use crate::overlay::{ExecGraph, RetainedTotal};
 use crate::store::RelTypes;
+use crate::UsedSet;
 
 /// Soft entry cap on the per-query lazy sorted CSR cache (~4 MiB of `PeerHop`).
 /// Entries beyond this cap are returned as transient charged [`LoadedSlice`]s
 /// released when the level finishes, keeping peak memory bounded (ADR-0463, ADR-0555).
-const MAX_CSR_CACHE_ENTRIES: usize = 262_144;
+pub(super) const MAX_CSR_CACHE_ENTRIES: usize = 262_144;
+
+struct TypeSlot {
+    key: Vec<SmallName>,
+    resolved: RelTypes,
+}
+
+/// Deduplicated relationship type filters shared across pattern edges.
+pub(super) struct TypeTable {
+    slots: Vec<TypeSlot>,
+}
+
+impl TypeTable {
+    pub(super) fn new() -> Self {
+        Self { slots: Vec::new() }
+    }
+
+    pub(super) fn intern(
+        &mut self,
+        graph: &ExecGraph<'_>,
+        rel: &relate_ir::RelPattern,
+    ) -> Result<u16> {
+        let mut names: Vec<SmallName> = rel.type_names().cloned().collect();
+        names.sort_unstable();
+        names.dedup();
+        if let Some(pos) = self.slots.iter().position(|s| s.key == names) {
+            return u16::try_from(pos).map_err(|_| {
+                relate_core::Error::Semantic(
+                    "pattern has more than 65535 distinct relationship type filters".into(),
+                )
+            });
+        }
+        let slot = u16::try_from(self.slots.len()).map_err(|_| {
+            relate_core::Error::Semantic(
+                "pattern has more than 65535 distinct relationship type filters".into(),
+            )
+        })?;
+        self.slots.push(TypeSlot {
+            key: names,
+            resolved: graph.rel_types_of(rel),
+        });
+        Ok(slot)
+    }
+
+    #[inline]
+    pub(super) fn resolved(&self, slot: u16) -> &RelTypes {
+        &self.slots[slot as usize].resolved
+    }
+}
 
 /// Direction tag for CSR cache keying.
 #[inline]
@@ -26,6 +76,15 @@ fn dir_key(dir: Direction) -> u8 {
         Direction::Incoming => 1,
         Direction::Both => 2,
     }
+}
+
+/// Maximum retained bytes a single [`CsrCache`] can charge before overflowing
+/// to per-slice charges (`entries * (size_of::<PeerHop>() + map_entries_bytes(1))`).
+#[inline]
+pub(super) fn max_csr_cache_retained_bytes() -> u64 {
+    (MAX_CSR_CACHE_ENTRIES as u64).saturating_mul(
+        (size_of::<PeerHop>() as u64).saturating_add(crate::workspace::map_entries_bytes(1)),
+    )
 }
 
 /// Owned, detached handle to a sorted adjacency slice.
@@ -73,29 +132,28 @@ impl CsrCache {
         })
     }
 
-    /// Ensure `(node, dir, type_slot)` is loaded and sorted, returning a zero-copy
-    /// detached [`LoadedSlice`].
-    pub(crate) fn load(
-        &mut self,
-        graph: &ExecGraph<'_>,
+    /// Return a cached slice for `(node, dir, type_slot)` without touching
+    /// store locks, or `None` on a cache miss.
+    #[inline]
+    pub(crate) fn get_cached(
+        &self,
         node: NodeId,
         dir: Direction,
         type_slot: u16,
-        types: &RelTypes,
-    ) -> Result<LoadedSlice> {
+    ) -> Option<LoadedSlice> {
         let key = (node, dir_key(dir), type_slot);
-        if let Some(&idx) = self.index.get(&key) {
-            return Ok(LoadedSlice {
-                slice: Rc::clone(&self.entries[idx]),
-                _charge: None,
-            });
-        }
+        self.index.get(&key).map(|&idx| LoadedSlice {
+            slice: Rc::clone(&self.entries[idx]),
+            _charge: None,
+        })
+    }
 
-        let mut list = Vec::new();
-        graph.try_for_each_hop_resolved(node, dir, types, |rid, peer| {
-            list.push(PeerHop { peer, rid });
-            Ok::<(), relate_core::Error>(())
-        })?;
+    fn finish_load(
+        &mut self,
+        graph: &ExecGraph<'_>,
+        key: (NodeId, u8, u16),
+        mut list: Vec<PeerHop>,
+    ) -> Result<LoadedSlice> {
         self.store_reads += list.len() as u64;
         list.sort_unstable_by_key(|h| (h.peer, h.rid));
 
@@ -120,6 +178,66 @@ impl CsrCache {
                 _charge: Some(charge),
             })
         }
+    }
+
+    /// Ensure `(node, dir, type_slot)` is loaded and sorted, returning a zero-copy
+    /// detached [`LoadedSlice`].
+    pub(crate) fn load(
+        &mut self,
+        graph: &ExecGraph<'_>,
+        node: NodeId,
+        dir: Direction,
+        type_slot: u16,
+        types: &RelTypes,
+    ) -> Result<LoadedSlice> {
+        if let Some(hit) = self.get_cached(node, dir, type_slot) {
+            return Ok(hit);
+        }
+
+        let key = (node, dir_key(dir), type_slot);
+        let mut list = Vec::new();
+        graph.try_for_each_hop_resolved(node, dir, types, |rid, peer| {
+            list.push(PeerHop { peer, rid });
+            Ok::<(), relate_core::Error>(())
+        })?;
+        self.finish_load(graph, key, list)
+    }
+
+    /// Ensure `(node, dir, type_slot)` is loaded and sorted using already-held
+    /// per-morsel read guards (valid only when `graph.has_no_pending_writes()`),
+    /// eliminating per-miss `RwLock` acquisitions and `Direction::Both`
+    /// `UsedSet` heap allocations.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn load_with_guards(
+        &mut self,
+        graph: &ExecGraph<'_>,
+        adj: &AdjReadGuards<'_>,
+        rels: &RelReadGuard<'_>,
+        node: NodeId,
+        dir: Direction,
+        type_slot: u16,
+        types: &RelTypes,
+        seen_scratch: &mut UsedSet,
+    ) -> Result<LoadedSlice> {
+        debug_assert!(graph.has_no_pending_writes());
+        if let Some(hit) = self.get_cached(node, dir, type_slot) {
+            return Ok(hit);
+        }
+
+        let key = (node, dir_key(dir), type_slot);
+        let mut list = Vec::new();
+        adj.for_each_hop_at(
+            rels,
+            node,
+            dir,
+            graph.snapshot_ts(),
+            types,
+            seen_scratch,
+            |rid, peer| {
+                list.push(PeerHop { peer, rid });
+            },
+        );
+        self.finish_load(graph, key, list)
     }
 }
 
@@ -158,7 +276,7 @@ pub(crate) fn peer_run(slice: &[PeerHop], target: NodeId) -> &[PeerHop] {
 /// Iterates distinct `peer` runs of the smallest slice and gallops into the
 /// remaining `k - 1` slices, invoking `on_match(peer, runs)` with `runs`
 /// ordered by the caller's original slice indices `0..k`.
-pub(super) fn intersect_k_slices(
+pub(crate) fn intersect_k_slices(
     slices: &[&[PeerHop]],
     mut on_match: impl FnMut(NodeId, &[&[PeerHop]]) -> Result<ControlFlow<()>>,
 ) -> Result<ControlFlow<()>> {
@@ -220,62 +338,101 @@ pub(super) fn intersect_k_slices(
 }
 
 /// Compute exact valid relationship tuple multiplicity across `runs`,
-/// respecting `DifferentRelationships` vs `RepeatableElements` and `used_rels`.
+/// respecting per-edge uniqueness groups (`None` = unconstrained / repeatable
+/// or singleton clause; `Some(g)` = distinct `RelId`s within group `g`) and
+/// already-used `(group, RelId)` pairs from ancestor levels.
 pub(super) fn count_valid_rel_tuples(
     runs: &[&[PeerHop]],
-    used_rels: &[RelId],
-    mode: MatchMode,
+    run_groups: &[Option<u16>],
+    used_rels: &[(u16, RelId)],
 ) -> u128 {
-    if mode == MatchMode::RepeatableElements {
+    debug_assert_eq!(runs.len(), run_groups.len());
+    if run_groups.iter().all(Option::is_none) {
         return runs
             .iter()
             .fold(1u128, |acc, r| acc.saturating_mul(r.len() as u128));
     }
 
+    let valid_count = |r: &[PeerHop], group: Option<u16>| -> u128 {
+        match group {
+            None => r.len() as u128,
+            Some(g) => r
+                .iter()
+                .filter(|h| !used_rels.contains(&(g, h.rid)))
+                .count() as u128,
+        }
+    };
+
     match runs {
         [] => 1,
-        [r0] => r0.iter().filter(|h| !used_rels.contains(&h.rid)).count() as u128,
+        [r0] => valid_count(r0, run_groups[0]),
         [r0, r1] => {
-            let c0 = r0.iter().filter(|h| !used_rels.contains(&h.rid)).count() as u128;
+            let c0 = valid_count(r0, run_groups[0]);
             if c0 == 0 {
                 return 0;
             }
-            let c1 = r1.iter().filter(|h| !used_rels.contains(&h.rid)).count() as u128;
+            let c1 = valid_count(r1, run_groups[1]);
             if c1 == 0 {
                 return 0;
             }
-            let overlap = r0
-                .iter()
-                .filter(|h| {
-                    !used_rels.contains(&h.rid)
-                        && r1.binary_search_by_key(&h.rid, |x| x.rid).is_ok()
-                })
-                .count() as u128;
-            c0.saturating_mul(c1).saturating_sub(overlap)
+            if let (Some(g0), Some(g1)) = (run_groups[0], run_groups[1]) {
+                if g0 == g1 {
+                    let overlap = r0
+                        .iter()
+                        .filter(|h| {
+                            !used_rels.contains(&(g0, h.rid))
+                                && r1.binary_search_by_key(&h.rid, |x| x.rid).is_ok()
+                        })
+                        .count() as u128;
+                    return c0.saturating_mul(c1).saturating_sub(overlap);
+                }
+            }
+            c0.saturating_mul(c1)
         }
         _ => {
             let mut picked = Vec::with_capacity(runs.len());
-            count_distinct_rec(runs, 0, used_rels, &mut picked)
+            count_distinct_rec(runs, run_groups, 0, used_rels, &mut picked)
         }
     }
 }
 
 fn count_distinct_rec(
     runs: &[&[PeerHop]],
+    run_groups: &[Option<u16>],
     idx: usize,
-    used_rels: &[RelId],
-    picked: &mut Vec<RelId>,
+    used_rels: &[(u16, RelId)],
+    picked: &mut Vec<(u16, RelId)>,
 ) -> u128 {
     if idx == runs.len() {
         return 1;
     }
+    let Some(g) = run_groups[idx] else {
+        let len = runs[idx].len() as u128;
+        if len == 0 {
+            return 0;
+        }
+        return len.saturating_mul(count_distinct_rec(
+            runs,
+            run_groups,
+            idx + 1,
+            used_rels,
+            picked,
+        ));
+    };
     let mut total = 0u128;
     for h in runs[idx] {
-        if used_rels.contains(&h.rid) || picked.contains(&h.rid) {
+        let key = (g, h.rid);
+        if used_rels.contains(&key) || picked.contains(&key) {
             continue;
         }
-        picked.push(h.rid);
-        total = total.saturating_add(count_distinct_rec(runs, idx + 1, used_rels, picked));
+        picked.push(key);
+        total = total.saturating_add(count_distinct_rec(
+            runs,
+            run_groups,
+            idx + 1,
+            used_rels,
+            picked,
+        ));
         picked.pop();
     }
     total

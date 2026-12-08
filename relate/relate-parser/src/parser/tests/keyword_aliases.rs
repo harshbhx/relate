@@ -12,18 +12,17 @@
 use super::*;
 use relate_names::SmallName;
 
-/// ADR-0191's `exception_rows` for the alias and reference groups (all 34
-/// are reference rows): the 18 rows whose existing meaning wins and so stay
-/// syntax errors (`NOT`, `DISTINCT` and `ALL` spellings) plus the 16
+/// ADR-0191's `exception_rows` for the alias and reference groups (all 30
+/// are reference rows): the 14 rows whose existing meaning wins and so stay
+/// syntax errors (`NOT` and `DISTINCT` spellings) plus the 16
 /// over-acceptance rows (literal and set-quantifier spellings Relate
 /// accepts where Neo4j rejects). Each exception row keeps the `relate`
 /// outcome recorded in `probe.tsv`; every other row of the two groups with
 /// `neo4j=accepted` parses.
-const EXCEPTION_IDS: [&str; 34] = [
+const EXCEPTION_IDS: [&str; 30] = [
     "ref-aggregate-arg/NOT",
     "ref-arithmetic/FALSE",
     "ref-arithmetic/TRUE",
-    "ref-comparison/ALL",
     "ref-comparison/DISTINCT",
     "ref-comparison/NOT",
     "ref-function-arg/ALL",
@@ -33,7 +32,6 @@ const EXCEPTION_IDS: [&str; 34] = [
     "ref-function-arg/TRUE",
     "ref-list-element/NOT",
     "ref-order-by/NOT",
-    "ref-property-base/ALL",
     "ref-property-base/DISTINCT",
     "ref-property-base/FALSE",
     "ref-property-base/INF",
@@ -41,7 +39,6 @@ const EXCEPTION_IDS: [&str; 34] = [
     "ref-property-base/NAN",
     "ref-property-base/NOT",
     "ref-property-base/TRUE",
-    "ref-return-bare/ALL",
     "ref-return-bare/DISTINCT",
     "ref-return-bare/NOT",
     "ref-subscript-base/FALSE",
@@ -51,7 +48,6 @@ const EXCEPTION_IDS: [&str; 34] = [
     "ref-subscript-base/TRUE",
     "ref-where/NOT",
     "ref-with-after-comma/NOT",
-    "ref-with-first/ALL",
     "ref-with-first/DISTINCT",
     "ref-with-first/NOT",
 ];
@@ -159,8 +155,8 @@ fn probe_alias_and_reference_rows_parse_as_decided() {
             );
         }
     }
-    assert_eq!(accepted_checked, 1157, "neo4j-accepted non-exception rows");
-    assert_eq!(exception_checked, 34, "exception rows");
+    assert_eq!(accepted_checked, 1161, "neo4j-accepted non-exception rows");
+    assert_eq!(exception_checked, EXCEPTION_IDS.len(), "exception rows");
 }
 
 /// ADR-0191 Decision point 2: the keyword after `AS` is the alias at all
@@ -228,8 +224,8 @@ fn keyword_literals_keep_their_literal_meaning() {
         ),
     ];
     for (query, is_expected, what) in cases {
-        match return_expr(&parse_ok(query)) {
-            Expr::Literal(v) => assert!(
+        match &return_expr(&parse_ok(query)).kind {
+            ExprKind::Literal(v) => assert!(
                 is_expected(v),
                 "{query}: expected the {what} literal, got {v:?}"
             ),
@@ -242,14 +238,18 @@ fn keyword_literals_keep_their_literal_meaning() {
 /// DISTINCT/ALL modifiers and the in-`fn(` set quantifiers keep their
 /// meaning, and the resolutions rows that record a syntax error stay
 /// syntax errors (`res-return-distinct`, `res-with-distinct`,
-/// `res-count-distinct`, `res-return-not`, `res-all-ref`).
+/// `res-count-distinct`, `res-return-not`). ADR-0792: `ALL` with no return
+/// item after it is a variable; `RETURN ALL 1` keeps the modifier.
 #[test]
 fn keyword_reference_existing_meanings_keep_priority() {
     // `RETURN NOT true` is negation, not a variable named NOT.
-    match return_expr(&parse_ok("RETURN NOT true")) {
-        Expr::Unary(u) => {
+    match &return_expr(&parse_ok("RETURN NOT true")).kind {
+        ExprKind::Unary(u) => {
             assert_eq!(u.op, "NOT");
-            assert_eq!(u.expr, Expr::Literal(LiteralValue::Bool(true)));
+            assert_eq!(
+                u.expr,
+                Expr::unspanned(ExprKind::Literal(LiteralValue::Bool(true)))
+            );
         }
         other => panic!("expected NOT negation, got {other:?}"),
     }
@@ -261,33 +261,48 @@ fn keyword_reference_existing_meanings_keep_priority() {
     let all_stmt = parse_ok("RETURN ALL 1");
     let all = return_clause(&all_stmt);
     assert!(!all.distinct);
-    assert_eq!(all.items[0].expr, Expr::Literal(LiteralValue::Integer(1)));
+    assert_eq!(
+        all.items[0].expr,
+        Expr::unspanned(ExprKind::Literal(LiteralValue::Integer(1)))
+    );
 
     // `count(DISTINCT x)` keeps `distinct = true`; `count(ALL x)` keeps the
     // explicit-default quantifier.
-    match return_expr(&parse_ok("RETURN count(DISTINCT x)")) {
-        Expr::FunctionCall(f) => {
+    match &return_expr(&parse_ok("RETURN count(DISTINCT x)")).kind {
+        ExprKind::FunctionCall(f) => {
             assert_eq!(f.name, "count");
             assert!(f.distinct);
-            assert_eq!(f.args, vec![Expr::Variable("x".into())]);
+            assert_eq!(
+                f.args,
+                vec![Expr::unspanned(ExprKind::Variable("x".into()))]
+            );
         }
         other => panic!("expected count(), got {other:?}"),
     }
-    match return_expr(&parse_ok("RETURN count(ALL x)")) {
-        Expr::FunctionCall(f) => {
+    match &return_expr(&parse_ok("RETURN count(ALL x)")).kind {
+        ExprKind::FunctionCall(f) => {
             assert_eq!(f.name, "count");
             assert!(!f.distinct);
-            assert_eq!(f.args, vec![Expr::Variable("x".into())]);
+            assert_eq!(
+                f.args,
+                vec![Expr::unspanned(ExprKind::Variable("x".into()))]
+            );
         }
         other => panic!("expected count(), got {other:?}"),
     }
 
     // `RETURN 1 + 2` is untouched.
-    match return_expr(&parse_ok("RETURN 1 + 2")) {
-        Expr::Binary(b) => {
+    match &return_expr(&parse_ok("RETURN 1 + 2")).kind {
+        ExprKind::Binary(b) => {
             assert_eq!(b.op, "+");
-            assert_eq!(b.left, Expr::Literal(LiteralValue::Integer(1)));
-            assert_eq!(b.right, Expr::Literal(LiteralValue::Integer(2)));
+            assert_eq!(
+                b.left,
+                Expr::unspanned(ExprKind::Literal(LiteralValue::Integer(1)))
+            );
+            assert_eq!(
+                b.right,
+                Expr::unspanned(ExprKind::Literal(LiteralValue::Integer(2)))
+            );
         }
         other => panic!("expected 1 + 2, got {other:?}"),
     }
@@ -298,9 +313,6 @@ fn keyword_reference_existing_meanings_keep_priority() {
         "WITH distinct RETURN 1",
         "RETURN count(distinct)",
         "RETURN not",
-        "WITH 1 AS `all` RETURN all AS r",
-        "RETURN ALL",
-        "WITH ALL RETURN 1",
     ] {
         assert!(parse(query).is_err(), "{query:?} must stay a syntax error");
     }
@@ -318,6 +330,50 @@ fn keyword_reference_existing_meanings_keep_priority() {
     }
 }
 
+/// ADR-0792: `ALL` with no return item after it is a variable; `RETURN ALL 1`
+/// keeps the modifier (pinned in
+/// `keyword_reference_existing_meanings_keep_priority`).
+#[test]
+fn all_without_a_return_item_is_a_variable() {
+    // Each query's first RETURN item reads back as the variable `all`.
+    for query in [
+        "WITH 1 AS `all` RETURN all AS r",
+        "WITH 1 AS all RETURN all",
+        "WITH 1 AS all RETURN all, 2 AS b",
+        "WITH 1 AS all WITH all RETURN all ORDER BY all",
+        "UNWIND [1] AS all WITH all WHERE all = 1 RETURN all",
+    ] {
+        assert_eq!(
+            return_expr(&parse_ok(query)),
+            &Expr::unspanned(ExprKind::Variable("all".into())),
+            "{query:?}"
+        );
+    }
+    // Before an infix-only operator `all` is the left operand.
+    for query in [
+        "WITH 'a' AS all RETURN all || 'b' AS r",
+        "WITH 1 AS all RETURN all < 2 AS r",
+    ] {
+        match &return_item(&parse_ok(query)).expr.kind {
+            ExprKind::Binary(b) => {
+                assert_eq!(
+                    b.left,
+                    Expr::unspanned(ExprKind::Variable("all".into())),
+                    "{query:?}"
+                )
+            }
+            ExprKind::Comparison(c) => {
+                assert_eq!(
+                    c.left,
+                    Expr::unspanned(ExprKind::Variable("all".into())),
+                    "{query:?}"
+                )
+            }
+            other => panic!("{query:?}: expected an infix expression, got {other:?}"),
+        }
+    }
+}
+
 /// ADR-0191 Decision point 6: CASE/COUNT/EXISTS/COLLECT/REDUCE keep their
 /// forms when their grammar applies, and fall back to a variable otherwise
 /// (`res-case-ref`, `res-count-ref`, `res-exists-ref`, `res-collect-ref`);
@@ -327,21 +383,27 @@ fn keyword_forms_and_variable_fallbacks() {
     // The forms.
     assert!(matches!(
         return_expr(&parse_ok("RETURN CASE WHEN true THEN 1 END AS r")),
-        Expr::Case(_)
+        Expr {
+            kind: ExprKind::Case(_),
+            ..
+        }
     ));
     for (query, name) in [
         ("RETURN count(x) AS r", "count"),
         ("RETURN collect(x) AS r", "collect"),
         ("RETURN exists(n.p) AS r", "exists"),
     ] {
-        match return_expr(&parse_ok(query)) {
-            Expr::FunctionCall(f) => assert_eq!(f.name, name, "{query}"),
+        match &return_expr(&parse_ok(query)).kind {
+            ExprKind::FunctionCall(f) => assert_eq!(f.name, name, "{query}"),
             other => panic!("{query}: expected a function call, got {other:?}"),
         }
     }
     assert!(matches!(
         return_expr(&parse_ok("RETURN reduce(s = 0, x IN [1] | s + x) AS r")),
-        Expr::Reduce(_)
+        Expr {
+            kind: ExprKind::Reduce(_),
+            ..
+        }
     ));
 
     // The bare spellings fall back to variables, spelling kept as written.
@@ -357,7 +419,7 @@ fn keyword_forms_and_variable_fallbacks() {
     ] {
         assert_eq!(
             return_expr(&parse_ok(query)),
-            &Expr::Variable(SmallName::from_name(name)),
+            &Expr::unspanned(ExprKind::Variable(SmallName::from_name(name))),
             "{query}"
         );
     }
@@ -411,8 +473,8 @@ fn remove_clause_of(s: &Statement) -> &RemoveClause {
 /// The variable a SET/REMOVE item's `.prop` target navigates from.
 fn property_target_variable(item_property: &Option<PropertyAccess>, query: &str) -> SmallName {
     match item_property {
-        Some(pa) => match &pa.expr {
-            Expr::Variable(v) => v.clone(),
+        Some(pa) => match &pa.expr.kind {
+            ExprKind::Variable(v) => v.clone(),
             other => panic!("{query}: expected a variable base, got {other:?}"),
         },
         None => panic!("{query}: expected a property target"),

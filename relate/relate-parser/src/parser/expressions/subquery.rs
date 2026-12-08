@@ -1,6 +1,7 @@
 //! `EXISTS`, `COUNT` and `COLLECT` subquery expressions and their column-shape checks.
 
 use super::*;
+use crate::error::conclusion_refusal_message;
 
 impl<'a> Parser<'a> {
     /// Builds the one-clause `MATCH` `Statement` wrapping a subquery
@@ -36,16 +37,17 @@ impl<'a> Parser<'a> {
     /// already ruled out a map projection (`peek_brace_is_map_projection`).
     #[inline(never)]
     pub(in crate::parser) fn parse_exists_subquery(&mut self) -> ParseResult<Expr> {
+        let start = self.prev_token_start();
         self.next_token(); // consume {
         self.exists_subquery_depth += 1;
-        let result = self.parse_exists_subquery_body();
+        let result = self.with_subquery_body_isolated(Self::parse_exists_subquery_body);
         self.exists_subquery_depth -= 1;
-        result
+        result.map(|expr| self.respan(expr, start))
     }
 
     /// The body of [`Parser::parse_exists_subquery`] (the `{` consumed and
     /// the existence-probe depth already counted).
-    pub(super) fn parse_exists_subquery_body(&mut self) -> ParseResult<Expr> {
+    fn parse_exists_subquery_body(&mut self) -> ParseResult<Expr> {
         let peek = self.peek().clone();
         if peek.ty == TokenType::LeftParen {
             // Simple pattern: EXISTS { pattern }
@@ -58,19 +60,20 @@ impl<'a> Parser<'a> {
             };
             self.expect(TokenType::RightBrace)?;
             let stmt = Self::bare_pattern_match_statement(pattern, where_expr);
-            return Ok(Expr::ExistsSubquery(Box::new(ExistsSubqueryExpr {
-                statement: stmt,
-            })));
+            return Ok(Expr::unspanned(ExprKind::ExistsSubquery(Box::new(
+                ExistsSubqueryExpr { statement: stmt },
+            ))));
         }
         let stmt = self.parse_statement_block()?;
         self.expect(TokenType::RightBrace)?;
         // CIP-63: unlike COUNT, a distinct UNION inside EXISTS
-        // may omit RETURN in every branch (see the shared
-        // helper's doc comment).
-        self.check_subquery_union_consistency(&stmt, false)?;
-        Ok(Expr::ExistsSubquery(Box::new(ExistsSubqueryExpr {
-            statement: stmt,
-        })))
+        // may omit RETURN in every branch -- its arms are never
+        // judged by the allowed-conclusion list (COUNT's own check
+        // below is the one that judges).
+        self.check_subquery_union_consistency(&stmt)?;
+        Ok(Expr::unspanned(ExprKind::ExistsSubquery(Box::new(
+            ExistsSubqueryExpr { statement: stmt },
+        ))))
     }
 
     /// `COUNT { ... }` subquery expression -- mirrors `EXISTS { ... }`'s two
@@ -82,11 +85,19 @@ impl<'a> Parser<'a> {
     /// literals).
     #[inline(never)]
     pub(in crate::parser) fn parse_count_subquery(&mut self) -> ParseResult<Expr> {
+        let start = self.prev_token_start();
         self.next_token(); // consume {
+        let expr = self.with_subquery_body_isolated(Self::parse_count_subquery_body)?;
+        Ok(self.respan(expr, start))
+    }
+
+    /// The body of [`Parser::parse_count_subquery`] (the `{` consumed,
+    /// running isolated from the enclosing clause's paren-group flag).
+    fn parse_count_subquery_body(&mut self) -> ParseResult<Expr> {
         if self.peek_type() == TokenType::RightBrace {
-            // `COUNT { }` is a compile-time
-            // syntax error, not a valid (empty) subquery -- unlike EXISTS
-            // and COLLECT, which this batch leaves alone (out of scope).
+            // `COUNT { }` is a compile-time syntax error, not a valid
+            // (empty) subquery -- unlike `EXISTS { }` and
+            // `COLLECT { }`.
             return Err(
                 self.error("InvalidCountExpression: COUNT {} must contain a pattern or a query")
             );
@@ -102,20 +113,60 @@ impl<'a> Parser<'a> {
             };
             self.expect(TokenType::RightBrace)?;
             let stmt = Self::bare_pattern_match_statement(pattern, where_expr);
-            return Ok(Expr::CountSubquery(Box::new(CountSubqueryExpr {
-                statement: stmt,
-            })));
+            return Ok(Expr::unspanned(ExprKind::CountSubquery(Box::new(
+                CountSubqueryExpr { statement: stmt },
+            ))));
         }
         let stmt = self.parse_statement_block()?;
         self.expect(TokenType::RightBrace)?;
-        // The UNION rules (verified against Neo4j): a *distinct*
-        // UNION inside COUNT can never omit RETURN in any branch (its
-        // dedup needs comparable, named columns), unlike EXISTS below,
-        // which only cares about row existence and has no such need.
-        self.check_subquery_union_consistency(&stmt, true)?;
-        Ok(Expr::CountSubquery(Box::new(CountSubqueryExpr {
-            statement: stmt,
-        })))
+        // The shared UNION-consistency rules first (mix all-or-nothing,
+        // column names), then COUNT's own rule: inside COUNT, a *distinct*
+        // UNION whose branches all omit RETURN judges each branch's
+        // conclusion by the 42N71 allowed-conclusion list -- a void call
+        // without YIELD is an allowed arm conclusion (the unit form,
+        // contributing its one unit row), a MATCH is not. `UNION ALL`
+        // branches are judged by nothing: omitted-RETURN arms answer their
+        // driving rows.
+        self.check_subquery_union_consistency(&stmt)?;
+        self.check_count_union_arm_conclusions(&stmt)?;
+        Ok(Expr::unspanned(ExprKind::CountSubquery(Box::new(
+            CountSubqueryExpr { statement: stmt },
+        ))))
+    }
+
+    /// COUNT's own UNION rule (CIP-66 as live 2026.10.2 rules it,
+    /// REL8-2678): a body whose UNION chain joins a plain `UNION` (not
+    /// `UNION ALL`) anywhere and whose every branch omits RETURN judges
+    /// each branch's concluding clause by the 42N71 allowed-conclusion
+    /// list ([`first_refused_arm_conclusion`]'s one fold) — a feeding
+    /// conclusion (MATCH/WITH/UNWIND/USE) is refused naming the clause,
+    /// a void call without YIELD is the allowed unit form. The
+    /// pre-2678 blanket rule (an explicit RETURN required in every
+    /// branch of a distinct UNION) was coarser than live: it rejected
+    /// the void-call arms live accepts. `UNION ALL` joiners are never
+    /// judged — an all-omitted `UNION ALL` body answers each arm's
+    /// driving rows, and live agrees. EXISTS bodies never run this
+    /// check (CIP-63: existence cares about no such list; the
+    /// reference's judgment of EXISTS arms is not live-pinned, so this
+    /// site stays the one decision point for widening it).
+    fn check_count_union_arm_conclusions(&self, stmt: &Statement) -> ParseResult<()> {
+        let (branches, distinct_link_seen) = union_chain_branches(stmt);
+        // Self-contained: the judgment reads the branch set itself, never
+        // a sibling check's verdict — a chain that is not all-omitted is
+        // not this rule's (the shared consistency check owns the mix).
+        let all_omitted = branches
+            .iter()
+            .all(|b| matches!(branch_shape(&b.clauses), BranchShape::Omitted));
+        if !distinct_link_seen || !all_omitted {
+            return Ok(());
+        }
+        if let Some(keyword) = first_refused_arm_conclusion(branches.into_iter()) {
+            return Err(self.error(format!(
+                "IncompleteQuery: {}",
+                conclusion_refusal_message(keyword)
+            )));
+        }
+        Ok(())
     }
 
     /// CIP-63 (EXISTS) / CIP-66 (COUNT): shared UNION-consistency check for
@@ -126,22 +177,20 @@ impl<'a> Parser<'a> {
     /// "succeed" instead of raising the compile-time error the doc requires:
     /// (1) if any branch has an explicit RETURN, every branch must have one
     /// -- RETURN omission is all-or-nothing "for consistency"; (2) when
-    /// `reject_omitted_distinct` is set (COUNT, CIP-66: a distinct union
-    /// needs named columns to compare rows for deduplication), a plain
-    /// `UNION` (not `UNION ALL`) can never omit RETURN, even consistently
-    /// -- CIP-63 verified against Neo4j that EXISTS has no such
-    /// restriction, since existence doesn't care about column identity, so
-    /// callers checking an EXISTS body pass `false`; (3) when every branch
-    /// does have a RETURN, they must all project the same column names,
-    /// compared as a name multiset (order is irrelevant: the executor
-    /// reorders each branch's rows onto the head's columns) -- the general
-    /// (pre-existing) `DifferentColumnsInUnion` rule, which a UNION that
-    /// failed to parse at all inside these subqueries had been trivially
-    /// "satisfying" before.
+    /// every branch does have a RETURN, they must all project the same
+    /// column names, compared as a name multiset (order is irrelevant: the
+    /// executor reorders each branch's rows onto the head's columns) -- the
+    /// general (pre-existing) `DifferentColumnsInUnion` rule, which a UNION
+    /// that failed to parse at all inside these subqueries had been
+    /// trivially "satisfying" before. COUNT's own arm-conclusion rule (the
+    /// 42N71 allowed-conclusion list a distinct all-omitted chain's
+    /// branches are judged by, REL8-2678) is deliberately NOT this
+    /// check's -- the EXISTS body shares these two rules but never that
+    /// one, so it lives in its own COUNT-site check
+    /// ([`Parser::check_count_union_arm_conclusions`]).
     pub(in crate::parser) fn check_subquery_union_consistency(
         &self,
         stmt: &Statement,
-        reject_omitted_distinct: bool,
     ) -> ParseResult<()> {
         use relate_model::name_list::same_name_multiset;
 
@@ -149,16 +198,7 @@ impl<'a> Parser<'a> {
             return Ok(());
         }
 
-        let mut branches: Vec<&Statement> = vec![stmt];
-        let mut distinct_link_seen = false;
-        let mut current = &stmt.union;
-        while let Some(u) = current {
-            if !u.all {
-                distinct_link_seen = true;
-            }
-            branches.push(&u.statement);
-            current = &u.statement.union;
-        }
+        let (branches, _distinct_link_seen) = union_chain_branches(stmt);
 
         let shapes: Vec<BranchShape> = branches
             .iter()
@@ -170,11 +210,6 @@ impl<'a> Parser<'a> {
         if any_missing && any_present {
             return Err(self.error(
                 "DifferentColumnsInUnion: all UNION branches must consistently include or omit RETURN",
-            ));
-        }
-        if any_missing && distinct_link_seen && reject_omitted_distinct {
-            return Err(self.error(
-                "InvalidUnionOmittedReturn: a distinct UNION requires an explicit RETURN in every branch",
             ));
         }
         if !any_missing {
@@ -223,16 +258,24 @@ impl<'a> Parser<'a> {
     /// not a parsing concern.
     #[inline(never)]
     pub(in crate::parser) fn parse_collect_subquery(&mut self) -> ParseResult<Expr> {
+        let start = self.prev_token_start();
         self.next_token(); // consume {
+        let expr = self.with_subquery_body_isolated(Self::parse_collect_subquery_body)?;
+        Ok(self.respan(expr, start))
+    }
+
+    /// The body of [`Parser::parse_collect_subquery`] (the `{` consumed,
+    /// running isolated from the enclosing clause's paren-group flag).
+    fn parse_collect_subquery_body(&mut self) -> ParseResult<Expr> {
         if self.peek_type() == TokenType::RightBrace {
             return Err(self.error("A COLLECT subquery must end with a single return column"));
         }
         let stmt = self.parse_statement_block()?;
         self.expect(TokenType::RightBrace)?;
         self.check_collect_return_shape(&stmt)?;
-        Ok(Expr::CollectSubquery(Box::new(CollectSubqueryExpr {
-            statement: stmt,
-        })))
+        Ok(Expr::unspanned(ExprKind::CollectSubquery(Box::new(
+            CollectSubqueryExpr { statement: stmt },
+        ))))
     }
 
     /// Checks that `stmt` and every UNION-chained branch after it ends in a
@@ -258,4 +301,24 @@ impl<'a> Parser<'a> {
             }
         }
     }
+}
+
+/// The UNION chain of a subquery body's statement, spelled once for the
+/// two site checks that read it: the head plus every arm in source
+/// order, with the distinct-link fact (`UNION`, not `UNION ALL`,
+/// somewhere in the chain) — the enumeration both
+/// [`Parser::check_subquery_union_consistency`] (the shapes) and
+/// [`Parser::check_count_union_arm_conclusions`] (the distinct fact and
+/// the judgment's branches) consume, so the walk and its link flags
+/// live once.
+fn union_chain_branches(stmt: &Statement) -> (Vec<&Statement>, bool) {
+    let mut branches = vec![stmt];
+    let mut distinct_link_seen = false;
+    let mut current = &stmt.union;
+    while let Some(link) = current {
+        distinct_link_seen |= !link.all;
+        branches.push(&link.statement);
+        current = &link.statement.union;
+    }
+    (branches, distinct_link_seen)
 }

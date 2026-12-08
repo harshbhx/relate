@@ -4,7 +4,7 @@
 
 | Form | Open as | Notes |
 |------|---------|-------|
-| Directory | `relate --database ./mydata` | WAL + snapshot (Parquet by default in builds with that codec, else JSON; `--help` lists what is compiled in). `--snapshot-format` only on an **empty** directory (values as `--help` lists); never mix codecs in one database. Parquet checkpoints are wide-column parts (ADR-0553). |
+| Directory | `relate --database ./mydata` | WAL + snapshot (Parquet by default in builds with that codec, else JSON; `--help` lists what is compiled in). `--snapshot-format` on an **empty** directory or unbootstrapped markdown vault (values as `--help` lists); never mix codecs in one database. Parquet checkpoints are wide-column parts (ADR-0553). Unbootstrapped markdown vaults open directly into memory with zero disk mutations under `--read-only`, `--load`, `clone`, and `serve --read-only` — auto-detected from `.md` files or committed ontology (`ontology.yaml`/`ontology.json`/`relate.yaml`), or on any existing directory with `--snapshot-format markdown`; `--read-only=live` is refused without a WAL (ADR-0807). |
 | Single file | `relate --database ./mydata.rl` | `.rl` bundle: WAL + snapshot inside one host file (ADR-0074). Same semantics as the directory form — copy the one file to back it up. |
 | Ephemeral | `relate` | Gone when the process exits. Default when no path is given. |
 
@@ -140,7 +140,7 @@ document as YAML (labels, relationship types, property names with types);
 `get('json')` returns it as JSON. Steer the generated Cypher's labels,
 relationship types, and property names from it. The procedures' contracts
 are revised (ADR-0667); the accepted document
-is the published Ontology Graph Spec 1.1.0 shape, accepted from any
+is the published Ontology Graph Spec shape, accepted from any
 released version's canonical URI and re-stamped to the latest at `set`
 (ADR-0744), and `null` from `get`
 means none is set — a document exists only after `CALL
@@ -148,8 +148,9 @@ db.ontology.set($ontology)` stored one. The document engine is the
 published spec library (ADR-0744 §4): a refused document's validation
 messages are the library's own texts. Under the same opt-in,
 `CALL dbms.listCapabilities() YIELD name, value WHERE name =
-'ontology.supported.version' RETURN value` answers the highest spec
-version the engine accepts (`{"value":"1.1.0"}` today, ADR-0741) — the
+'ontology.supported_version' RETURN value` answers the highest spec
+version the engine accepts (today `1.2.0`, as
+`{"value":"1.2.0"}`, ADR-0741) — the
 same pin `set` validates against, so check it before writing a document
 against a newer spec.
 The procedures act on the session database and only `neo4j` holds the

@@ -31,18 +31,14 @@ use relate_names::NamedToken;
 
 use crate::ctx::ExecCtx;
 use crate::eval::bytecode::{PreparedBytecode, SelectionMask, BATCH_ROWS};
-use crate::exec::agg_fold::FoldedReturn;
 use crate::exec::chunk::{Chunk, Column};
-use crate::exec::degree_count::{BothEndDegreePlan, ProvenHop, TerminalHopCount};
-use crate::exec::kernels::count_entry::CountEntry;
 use crate::exec::kernels::matcher::Chain;
 use crate::exec::kernels::memo::MemoState;
 use crate::exec::kernels::program::{InternedLabels, NodeTarget};
-use crate::exec::kernels::{count_fold_tail, KernelMode, KernelOutput};
-use crate::exec::match_folds::FoldCtx;
+use crate::exec::kernels::{KernelMode, KernelOutput};
 use crate::exec::morsel_cross_filter::StageCrossFilters;
 use crate::exec::WalkTallies;
-use crate::overlay::ExecGraph;
+use crate::graph::AdjReadGuards;
 use crate::pattern_walk::{bind_node_stub, bind_rel_stub, CandidateStream};
 use crate::row::Row;
 use crate::store::RelTypes;
@@ -176,42 +172,40 @@ fn lineage_contains(chunk: &MorselChunk, r: usize, j: usize, rid: RelId) -> bool
     (0..j).any(|slot| chunk.rels[slot][r] == rid)
 }
 
-/// Pick the smaller-degree endpoint of `(a)-[dir:types]-(b)`, returning
-/// `(anchor, scan_dir, target, min_deg, reversed)`.
-#[inline]
-pub(crate) fn smaller_degree_side(
-    graph: &ExecGraph<'_>,
-    a: NodeId,
-    dir: Direction,
-    b: NodeId,
-    types: &RelTypes,
-) -> (NodeId, Direction, NodeId, usize, bool) {
-    let deg_a = graph.typed_adj_len_resolved(a, dir, types);
-    let deg_b = graph.typed_adj_len_resolved(b, dir.flip(), types);
-    if deg_b < deg_a {
-        (b, dir.flip(), a, deg_b, true)
-    } else {
-        (a, dir, b, deg_a, false)
-    }
-}
-
 /// Prepared node filter checking static labels and compiled [`PreparedBytecode`].
 pub(crate) struct PreparedNodeFilter<'a> {
     pub(crate) labels: InternedLabels<'a>,
     pub(crate) bytecode: Option<PreparedBytecode<'a>>,
-    pub(crate) memo: Option<MemoState<()>>,
+    memo: Option<MemoState<()>>,
 }
 
 impl<'a> PreparedNodeFilter<'a> {
+    /// Prepare a filter for unique start/hub streams (no memoization: each
+    /// candidate id is visited once, so batched `nodes.read_guard()` filtering
+    /// avoids `MemoLive` atomic contention).
     pub(crate) fn prepare(ctx: ExecCtx<'_>, target: &'a NodeTarget<'a>) -> Result<Self> {
+        Self::prepare_inner(ctx, target, false)
+    }
+
+    /// Prepare a filter for converging hop targets, enabling `NodeMemo` when
+    /// `target` has no compiled bytecode so repeated arrivals hit the local
+    /// memo and report PROFILE memo counters.
+    fn prepare_hop(ctx: ExecCtx<'_>, target: &'a NodeTarget<'a>) -> Result<Self> {
+        Self::prepare_inner(ctx, target, true)
+    }
+
+    fn prepare_inner(
+        ctx: ExecCtx<'_>,
+        target: &'a NodeTarget<'a>,
+        allow_memo: bool,
+    ) -> Result<Self> {
         let labels = InternedLabels::resolve(ctx, target.pattern);
         let bytecode = target
             .bytecode
             .as_ref()
             .map(|code| code.prepare(ctx))
             .transpose()?;
-        // Enable memo only when there is no bytecode so eval_batch executes directly:
-        let memo = if target.bytecode.is_none() && !target.unfiltered() {
+        let memo = if allow_memo && target.bytecode.is_none() && !target.unfiltered() {
             Some(MemoState::new((), ctx.graph))
         } else {
             None
@@ -230,31 +224,23 @@ impl<'a> PreparedNodeFilter<'a> {
         nodes: &[NodeId],
         mask: &mut SelectionMask,
     ) -> Result<()> {
-        let graph = ctx.graph;
         if let Some(memo) = &mut self.memo {
+            let graph = ctx.graph;
             for (i, &node) in nodes.iter().enumerate() {
                 if mask.is_set(i) {
-                    let admits = memo.answer(graph, node, || {
-                        if !self.labels.admits(graph, node) {
-                            return Ok(false);
-                        }
-                        Ok(true)
-                    })?;
+                    let admits =
+                        memo.answer(graph, node, || Ok(self.labels.admits(graph, node)))?;
                     if !admits {
                         mask.clear(i);
                     }
                 }
             }
-        } else {
-            for (i, &node) in nodes.iter().enumerate() {
-                if mask.is_set(i) && !self.labels.admits(graph, node) {
-                    mask.clear(i);
-                }
-            }
-            if let Some(bc) = &mut self.bytecode {
-                if mask.count_ones(nodes.len()) > 0 {
-                    bc.eval_batch(ctx, nodes, mask)?;
-                }
+            return Ok(());
+        }
+        self.labels.filter_batch(ctx.graph, nodes, mask);
+        if let Some(bc) = &mut self.bytecode {
+            if mask.count_ones(nodes.len()) > 0 {
+                bc.eval_batch(ctx, nodes, mask)?;
             }
         }
         Ok(())
@@ -423,22 +409,132 @@ impl MorselSink for SinkMode {
 }
 
 /// One hop stage prepared for morsel traversal.
-struct PreparedHop<'a> {
-    types: RelTypes,
-    traverse: Direction,
-    expand_into: Option<usize>,
-    filter: PreparedNodeFilter<'a>,
+pub(super) struct PreparedHop<'a> {
+    pub(super) types: RelTypes,
+    pub(super) traverse: Direction,
+    pub(super) expand_into: Option<usize>,
+    both_seen: crate::UsedSet,
+    pub(super) filter: PreparedNodeFilter<'a>,
+    pub(super) pattern: &'a relate_ir::NodePattern,
 }
 
 /// Pipeline core state without chunks.
-struct PipelineCore<'a> {
+pub(super) struct PipelineCore<'a> {
     k: usize,
-    hops: Vec<PreparedHop<'a>>,
-    cross_filters: StageCrossFilters<'a>,
+    pub(super) hops: Vec<PreparedHop<'a>>,
+    pub(super) cross_filters: StageCrossFilters<'a>,
     tallies: WalkTallies,
 }
 
 impl<'a> PipelineCore<'a> {
+    /// Record one candidate `(rid, peer)` step into `rest[0]` after checking
+    /// `expected_peer` (for `ExpandInto`) and relationship-uniqueness lineage.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn push_hop_candidate(
+        tallies: &WalkTallies,
+        input: &MorselChunk,
+        out: &mut MorselChunk,
+        r: usize,
+        j: usize,
+        expected_peer: Option<(NodeId, NodeId)>,
+        rid: RelId,
+        peer: NodeId,
+    ) -> bool {
+        let arrival = match expected_peer {
+            Some((want, target)) => {
+                if peer != want {
+                    return false;
+                }
+                target
+            }
+            None => peer,
+        };
+        if lineage_contains(input, r, j, rid) {
+            return false;
+        }
+        tallies.walk();
+        tallies.expansion_hop(j);
+        out.push_step(input, r, j, rid, arrival);
+        true
+    }
+
+    /// Resolve `(anchor, scan_dir, expected_peer, degree)` for one input row
+    /// using the caller's degree lookup (guarded or re-locking).
+    #[inline]
+    fn resolve_row_hop(
+        input: &MorselChunk,
+        r: usize,
+        j: usize,
+        hop_dir: Direction,
+        expand_into: Option<usize>,
+        degree_of: impl Fn(NodeId, Direction) -> usize,
+    ) -> (NodeId, Direction, Option<(NodeId, NodeId, bool)>, usize) {
+        let from = input.nodes[j][r];
+        if let Some(target_slot) = expand_into {
+            let target = input.nodes[target_slot][r];
+            let deg_a = degree_of(from, hop_dir);
+            let deg_b = degree_of(target, hop_dir.flip());
+            if deg_b < deg_a {
+                (target, hop_dir.flip(), Some((from, target, true)), deg_b)
+            } else {
+                (from, hop_dir, Some((target, target, false)), deg_a)
+            }
+        } else {
+            let deg = degree_of(from, hop_dir);
+            (from, hop_dir, None, deg)
+        }
+    }
+
+    /// Expand one input row `r` via the streaming re-locking `try_for_each_hop_resolved`
+    /// path (shared by the supernode fallback and the unbatched / `LIMIT` /
+    /// uncommitted-overlay path).
+    #[allow(clippy::too_many_arguments)]
+    fn expand_row_unbatched(
+        &mut self,
+        ctx: ExecCtx<'a>,
+        input: &MorselChunk,
+        rest: &mut [MorselChunk],
+        j: usize,
+        r: usize,
+        hop_types: &RelTypes,
+        hop_dir: Direction,
+        expand_into: Option<usize>,
+        sink: &mut dyn MorselSink,
+    ) -> Result<()> {
+        let (anchor, scan_dir, expected, _) =
+            Self::resolve_row_hop(input, r, j, hop_dir, expand_into, |n, d| {
+                ctx.graph.typed_adj_len_resolved(n, d, hop_types)
+            });
+        let expected_peer = expected.map(|(want, target, rev)| {
+            self.tallies.expand_into(rev);
+            (want, target)
+        });
+        ctx.graph
+            .try_for_each_hop_resolved::<Error>(anchor, scan_dir, hop_types, |rid, peer| {
+                ctx.graph.cancel_tick()?;
+                if sink.halted() {
+                    return Ok(());
+                }
+                if !Self::push_hop_candidate(
+                    &self.tallies,
+                    input,
+                    &mut rest[0],
+                    r,
+                    j,
+                    expected_peer,
+                    rid,
+                    peer,
+                ) {
+                    return Ok(());
+                }
+                if rest[0].is_full() || sink.remaining_want().is_some_and(|w| rest[0].len() >= w) {
+                    self.flush_and_filter_hop(ctx, rest, j, sink)?;
+                }
+                Ok(())
+            })
+    }
+
     fn expand_stage(
         &mut self,
         ctx: ExecCtx<'a>,
@@ -459,71 +555,101 @@ impl<'a> PipelineCore<'a> {
         let input = &curr[0];
         let input_len = input.len();
 
+        // Fast batched path on read-only snapshots without a small LIMIT: hold
+        // adjacency + rel read guards across consecutive input rows until
+        // `rest[0]` fills to `BATCH_ROWS`, then drop guards before recursing
+        // into `flush_and_filter_hop`.
+        if ctx.graph.has_no_pending_writes() && sink.remaining_want().is_none() {
+            let ts = ctx.graph.snapshot_ts();
+            let mut r = 0usize;
+            while r < input_len && !sink.halted() {
+                let mut supernode_row = None;
+                {
+                    let guards = ctx.graph.base().adj_read_guards();
+                    let rels = ctx.graph.base().rels_read_guard();
+                    let seen = &mut self.hops[j].both_seen;
+                    while r < input_len && !rest[0].is_full() {
+                        ctx.graph.cancel_tick()?;
+                        let (anchor, scan_dir, expected, deg) =
+                            Self::resolve_row_hop(input, r, j, hop_dir, expand_into, |n, d| {
+                                guards.typed_adj_len(n, d, &hop_types)
+                            });
+                        if deg > BATCH_ROWS {
+                            supernode_row = Some(r);
+                            break;
+                        }
+                        if !rest[0].is_empty() && rest[0].len() + deg > BATCH_ROWS {
+                            break;
+                        }
+                        let expected_peer = expected.map(|(want, target, rev)| {
+                            self.tallies.expand_into(rev);
+                            (want, target)
+                        });
+                        guards.for_each_hop_at(
+                            &rels,
+                            anchor,
+                            scan_dir,
+                            ts,
+                            &hop_types,
+                            seen,
+                            |rid, peer| {
+                                Self::push_hop_candidate(
+                                    &self.tallies,
+                                    input,
+                                    &mut rest[0],
+                                    r,
+                                    j,
+                                    expected_peer,
+                                    rid,
+                                    peer,
+                                );
+                            },
+                        );
+                        r += 1;
+                    }
+                }
+                if !rest[0].is_empty() && !sink.halted() {
+                    self.flush_and_filter_hop(ctx, rest, j, sink)?;
+                }
+                if let Some(sr) = supernode_row {
+                    if !sink.halted() {
+                        self.expand_row_unbatched(
+                            ctx,
+                            input,
+                            rest,
+                            j,
+                            sr,
+                            &hop_types,
+                            hop_dir,
+                            expand_into,
+                            sink,
+                        )?;
+                        if !rest[0].is_empty() && !sink.halted() {
+                            self.flush_and_filter_hop(ctx, rest, j, sink)?;
+                        }
+                    }
+                    r = sr + 1;
+                }
+            }
+            return Ok(());
+        }
+
         for r in 0..input_len {
             ctx.graph.cancel_tick()?;
             if sink.halted() {
                 break;
             }
-            let from = input.nodes[j][r];
-
-            if let Some(target_slot) = expand_into {
-                let target = input.nodes[target_slot][r];
-                let (anchor, scan_dir, _, _, reversed) =
-                    smaller_degree_side(ctx.graph, from, hop_dir, target, &hop_types);
-
-                self.tallies.expand_into(reversed);
-                ctx.graph.try_for_each_neighbor_resolved::<Error>(
-                    anchor,
-                    scan_dir,
-                    &hop_types,
-                    |rid| {
-                        ctx.graph.cancel_tick()?;
-                        if sink.halted() {
-                            return Ok(());
-                        }
-                        if ctx.graph.hop(from, rid, hop_dir) != Some(target) {
-                            return Ok(());
-                        }
-                        if lineage_contains(input, r, j, rid) {
-                            return Ok(());
-                        }
-                        self.tallies.walk();
-                        self.tallies.expansion_hop(j);
-                        rest[0].push_step(input, r, j, rid, target);
-                        if rest[0].is_full()
-                            || sink.remaining_want().is_some_and(|w| rest[0].len() >= w)
-                        {
-                            self.flush_and_filter_hop(ctx, rest, j, sink)?;
-                        }
-                        Ok(())
-                    },
-                )?;
-            } else {
-                ctx.graph.try_for_each_hop_resolved::<Error>(
-                    from,
-                    hop_dir,
-                    &hop_types,
-                    |rid, arrival| {
-                        ctx.graph.cancel_tick()?;
-                        if sink.halted() {
-                            return Ok(());
-                        }
-                        if lineage_contains(input, r, j, rid) {
-                            return Ok(());
-                        }
-                        self.tallies.walk();
-                        self.tallies.expansion_hop(j);
-                        rest[0].push_step(input, r, j, rid, arrival);
-                        if rest[0].is_full()
-                            || sink.remaining_want().is_some_and(|w| rest[0].len() >= w)
-                        {
-                            self.flush_and_filter_hop(ctx, rest, j, sink)?;
-                        }
-                        Ok(())
-                    },
-                )?;
-            }
-
+            self.expand_row_unbatched(
+                ctx,
+                input,
+                rest,
+                j,
+                r,
+                &hop_types,
+                hop_dir,
+                expand_into,
+                sink,
+            )?;
             if sink.halted() {
                 break;
             }
@@ -574,14 +700,18 @@ impl<'a> PipelineCore<'a> {
 
 /// Internal pipeline runner state holding pre-allocated stage buffers.
 pub(crate) struct PipelineRunner<'a> {
-    ctx: ExecCtx<'a>,
-    core: PipelineCore<'a>,
-    stage_chunks: Vec<MorselChunk>,
+    pub(super) ctx: ExecCtx<'a>,
+    pub(super) core: PipelineCore<'a>,
+    pub(super) stage_chunks: Vec<MorselChunk>,
     _charge: WorkspaceCharge,
 }
 
+/// Per-start multiplicity callback supplied by callers that fold an initial
+/// homogeneous hop into row weights before driving the pipeline.
+pub(crate) type StartWeightFn<'w> = &'w dyn Fn(&AdjReadGuards<'_>, NodeId, &WalkTallies) -> u64;
+
 impl<'a> PipelineRunner<'a> {
-    fn total_stage_bytes(k: usize, weighted: bool) -> usize {
+    pub(crate) fn total_stage_bytes(k: usize, weighted: bool) -> usize {
         let mut total = 0;
         for stage in 0..=k {
             let node_bytes = (stage + 1) * BATCH_ROWS * std::mem::size_of::<NodeId>();
@@ -650,7 +780,9 @@ impl<'a> PipelineRunner<'a> {
                 types: ctx.graph.rel_types_of(hop.rel),
                 traverse: hop.traverse,
                 expand_into,
-                filter: PreparedNodeFilter::prepare(ctx, &hop.target)?,
+                both_seen: crate::UsedSet::default(),
+                filter: PreparedNodeFilter::prepare_hop(ctx, &hop.target)?,
+                pattern: hop.target.pattern,
             });
         }
         let cross_filters = StageCrossFilters::prepare(ctx, &chain.cross_filters, k, start_hop)?;
@@ -703,6 +835,9 @@ impl<'a> PipelineRunner<'a> {
             return Ok(());
         }
         let mut start_filter = PreparedNodeFilter::prepare(self.ctx, start_target)?;
+        if self.try_two_hop_intersect(starts, &mut start_filter, sink)? {
+            return Ok(());
+        }
         for batch in starts.chunks(BATCH_ROWS) {
             self.ctx.graph.cancel_tick()?;
             if sink.halted() {
@@ -713,13 +848,13 @@ impl<'a> PipelineRunner<'a> {
         Ok(())
     }
 
-    /// Filter one bounded chunk of start nodes, optionally attach `head_proven`
-    /// multiplicity weights, and drive the chunk through the hop stages.
-    fn execute_batch(
+    /// Filter one bounded chunk of start nodes, optionally attach a per-start
+    /// multiplicity weight, and drive the chunk through the hop stages.
+    pub(crate) fn execute_batch(
         &mut self,
         batch: &[NodeId],
         start_filter: &mut PreparedNodeFilter<'a>,
-        head_proven: Option<&ProvenHop>,
+        start_weight: Option<StartWeightFn<'_>>,
         sink: &mut dyn MorselSink,
     ) -> Result<()> {
         let mut mask = SelectionMask::all_set(batch.len());
@@ -729,16 +864,21 @@ impl<'a> PipelineRunner<'a> {
         }
 
         self.stage_chunks[0].clear();
-        for idx in mask.iter_set(batch.len()) {
-            let node = batch[idx];
-            if let Some(head) = head_proven {
-                let weight = head.degree(self.ctx.graph, node, &self.core.tallies);
+        if let Some(weight_of) = start_weight {
+            let guards = self.ctx.graph.base().adj_read_guards();
+            for idx in mask.iter_set(batch.len()) {
+                let node = batch[idx];
+                let weight = weight_of(&guards, node, &self.core.tallies);
                 if weight == 0 {
                     continue;
                 }
                 self.stage_chunks[0].weights.push(weight);
+                self.stage_chunks[0].nodes[0].push(node);
             }
-            self.stage_chunks[0].nodes[0].push(node);
+        } else {
+            for idx in mask.iter_set(batch.len()) {
+                self.stage_chunks[0].nodes[0].push(batch[idx]);
+            }
         }
         if self.stage_chunks[0].is_empty() || !self.apply_start_cross_filters()? {
             return Ok(());
@@ -749,25 +889,30 @@ impl<'a> PipelineRunner<'a> {
     }
 
     /// Stream `starts` (either chunked `IdVec` `AllNodes` or pre-selected `Ids`),
-    /// optionally attaching `head_proven.degree` as each row's multiplicity
-    /// weight before entering the pipeline hops.
+    /// optionally attaching a per-start multiplicity weight before entering the
+    /// pipeline hops.
     pub(crate) fn execute_stream(
         &mut self,
         starts: &CandidateStream,
         start_target: &'a NodeTarget<'a>,
-        head_proven: Option<&ProvenHop>,
+        start_weight: Option<StartWeightFn<'_>>,
         sink: &mut dyn MorselSink,
     ) -> Result<()> {
         if sink.halted() {
             return Ok(());
         }
         let mut start_filter = PreparedNodeFilter::prepare(self.ctx, start_target)?;
+        if let (None, CandidateStream::Ids(ids)) = (start_weight, starts) {
+            if self.try_two_hop_intersect(ids, &mut start_filter, sink)? {
+                return Ok(());
+            }
+        }
         starts.for_each_batch(self.ctx.graph, BATCH_ROWS, |batch| {
             self.ctx.graph.cancel_tick()?;
             if sink.halted() {
                 return Ok(ControlFlow::Break(()));
             }
-            self.execute_batch(batch, &mut start_filter, head_proven, sink)?;
+            self.execute_batch(batch, &mut start_filter, start_weight, sink)?;
             if sink.halted() {
                 Ok(ControlFlow::Break(()))
             } else {
@@ -838,118 +983,4 @@ pub(crate) fn try_morsel_match(
     }
 }
 
-/// Sink tallying `O(1)` terminal-hop completions (optionally scaled by per-row
-/// head-hop multiplicity weights when `chunk.weights` is populated).
-struct TerminalTallySink<'a> {
-    terminal: &'a TerminalHopCount,
-    prefix_hops: &'a [crate::exec::kernels::matcher::Hop<'a>],
-    overlap_offset: usize,
-    tallies: WalkTallies,
-    tally: u128,
-}
-
-impl MorselSink for TerminalTallySink<'_> {
-    fn consume(&mut self, ctx: ExecCtx<'_>, chunk: &MorselChunk) -> Result<()> {
-        for r in 0..chunk.len() {
-            ctx.graph.cancel_tick()?;
-            let completions = self.terminal.completions_with_offset(
-                ctx,
-                chunk,
-                r,
-                self.prefix_hops,
-                self.overlap_offset,
-                &self.tallies,
-            );
-            let weight = chunk.weights.get(r).copied().unwrap_or(1);
-            self.tally += u128::from(weight) * u128::from(completions);
-        }
-        Ok(())
-    }
-}
-
-/// Execute a `k >= 3` chain count fold with both-end degree folding (head-hop
-/// weight on slot 1 + terminal-hop degree on slot `k - 1`), traversing only the
-/// `k - 2` middle hops. Returns `Ok(None)` if a concurrent write invalidated
-/// the consistency proof mid-pass.
-fn morsel_both_end_count(
-    ctx: ExecCtx<'_>,
-    chain: &Chain<'_>,
-    plan: &BothEndDegreePlan,
-    slot1_starts: &CandidateStream,
-) -> Result<Option<u128>> {
-    if slot1_starts.is_empty() {
-        return Ok(plan.is_still_valid(ctx.graph).then_some(0));
-    }
-    let middle_len = chain.hops.len() - 2;
-    let mut runner = PipelineRunner::new_window(ctx, chain, 1, middle_len, true)?;
-    let mut sink = TerminalTallySink {
-        terminal: &plan.terminal,
-        prefix_hops: &chain.hops[1..1 + middle_len],
-        overlap_offset: 1,
-        tallies: WalkTallies::default(),
-        tally: 0,
-    };
-    runner.execute_stream(
-        slot1_starts,
-        &chain.hops[0].target,
-        Some(&plan.head),
-        &mut sink,
-    )?;
-    Ok(plan.is_still_valid(ctx.graph).then_some(sink.tally))
-}
-
-/// Execute a chain count fold via the morsel pipeline without materializing rows (subsuming `chain_count.rs`).
-pub(crate) fn morsel_count(
-    ctx: ExecCtx<'_>,
-    chain: &Chain<'_>,
-    starts: CandidateStream,
-) -> Result<u128> {
-    // ADR-0739: short-circuit an unfiltered, label-homogeneous terminal hop in O(1).
-    if let Some(terminal) = TerminalHopCount::prove(ctx, chain) {
-        let prefix_len = chain.hops.len() - 1;
-        let mut runner = PipelineRunner::new_prefix(ctx, chain, prefix_len)?;
-        let mut sink = TerminalTallySink {
-            terminal: &terminal,
-            prefix_hops: &chain.hops[..prefix_len],
-            overlap_offset: 0,
-            tallies: WalkTallies::default(),
-            tally: 0,
-        };
-        runner.execute_stream(&starts, &chain.start, None, &mut sink)?;
-        if terminal.is_still_valid(ctx.graph) {
-            return Ok(sink.tally);
-        }
-    }
-    let mut runner = PipelineRunner::new(ctx, chain)?;
-    let mut sink = SinkMode::Count { tally: 0 };
-    runner.execute_stream(&starts, &chain.start, None, &mut sink)?;
-    if let SinkMode::Count { tally } = sink {
-        Ok(tally)
-    } else {
-        unreachable!()
-    }
-}
-
-/// The fold entry: `clauses` starts at the `MATCH`, its `RETURN count(...)` follows.
-pub(crate) fn try_fold_morsel_count(ctx: &FoldCtx<'_>) -> Result<Option<FoldedReturn>> {
-    if let Some(folded) = crate::exec::degree_count::try_fold_star_degree_count(ctx)? {
-        return Ok(Some(folded));
-    }
-    let Some(entry) = CountEntry::open(ctx) else {
-        return Ok(None);
-    };
-    let Some(contract) = entry.chain() else {
-        return Ok(None);
-    };
-    let exec = entry.exec_ctx();
-    if let Some(plan) = BothEndDegreePlan::prove(exec, &contract) {
-        let slot1_starts = entry.scan_target_stream(&contract.hops[0].target)?;
-        if let Some(count) = morsel_both_end_count(exec, &contract, &plan, &slot1_starts)? {
-            entry.mark_engaged();
-            return Ok(count_fold_tail(exec.graph, count, entry.item));
-        }
-    }
-    let (exec, starts) = entry.scan_stream(&contract)?;
-    let count = morsel_count(exec, &contract, starts)?;
-    Ok(count_fold_tail(exec.graph, count, entry.item))
-}
+pub(crate) use crate::exec::morsel_pipeline_count::try_fold_morsel_count;

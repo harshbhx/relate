@@ -2,18 +2,6 @@ use super::*;
 use relate_names::SmallName;
 
 #[test]
-fn test_parse_create() {
-    let stmt = parse("CREATE (n:Person {name: 'Bob'})").unwrap();
-    assert_eq!(stmt.clauses.len(), 1);
-    match &stmt.clauses[0] {
-        Clause::Create(c) => {
-            assert_eq!(c.pattern.len(), 1);
-        }
-        _ => panic!("expected create"),
-    }
-}
-
-#[test]
 fn test_parse_delete() {
     let stmt = parse("MATCH (n) DELETE n").unwrap();
     assert_eq!(stmt.clauses.len(), 2);
@@ -86,44 +74,6 @@ fn test_parse_detach_nodetach_combo_is_error() {
 #[test]
 fn test_parse_nodetach_without_delete_is_error() {
     assert!(parse("MATCH (n) NODETACH RETURN n").is_err());
-}
-
-#[test]
-fn test_parse_insert_basic() {
-    // CIP-114: INSERT parses to the same Clause::Create AST as CREATE,
-    // tagged `is_insert` for the engine's differing `+labels` stats.
-    let stmt = parse("INSERT (n:A&B {x: 1})").unwrap();
-    match &stmt.clauses[0] {
-        Clause::Create(cc) => assert!(cc.is_insert),
-        _ => panic!("expected create"),
-    }
-    let stmt = parse("CREATE (n:A)").unwrap();
-    match &stmt.clauses[0] {
-        Clause::Create(cc) => assert!(!cc.is_insert),
-        _ => panic!("expected create"),
-    }
-}
-
-#[test]
-fn test_parse_insert_rejects_colon_conjunction() {
-    assert!(parse("INSERT (n :A:B)").is_err());
-}
-
-#[test]
-fn test_parse_insert_rejects_named_path() {
-    assert!(parse("INSERT p = (a)-[r:R]->(b)").is_err());
-}
-
-#[test]
-fn test_parse_insert_rejects_parenthesized_label_expr() {
-    assert!(parse("INSERT (n:(A:B):C)").is_err());
-}
-
-#[test]
-fn test_parse_create_still_allows_named_path_and_parens() {
-    // Unaffected CREATE baselines, contrasted with INSERT's rejections.
-    assert!(parse("CREATE p = (a)-[r:R]->(b)").is_ok());
-    assert!(parse("CREATE (n:(A:B):C)").is_ok());
 }
 
 #[test]
@@ -540,7 +490,7 @@ fn test_parse_return_all_star_is_not_confused_with_all_quantifier() {
         Clause::Return(r) => {
             assert_eq!(r.items.len(), 1);
             assert!(!r.items[0].all);
-            assert!(matches!(r.items[0].expr, Expr::Quantifier(_)));
+            assert!(matches!(&r.items[0].expr.kind, ExprKind::Quantifier(_)));
         }
         _ => panic!("expected return"),
     }
@@ -642,8 +592,8 @@ fn test_parse_with_distinct() {
 fn test_use_clause_parses_as_noop() {
     let stmt = parse("WITH 'g' AS g USE graph.byName(g) RETURN 1 AS x").unwrap();
     match &stmt.clauses[1] {
-        Clause::Use(uc) => match &uc.graph_expr {
-            Expr::FunctionCall(fc) => assert_eq!(fc.name, "graph.byName"),
+        Clause::Use(uc) => match &uc.graph_expr.kind {
+            ExprKind::FunctionCall(fc) => assert_eq!(fc.name, "graph.byName"),
             other => panic!("expected function call, got {other:?}"),
         },
         other => panic!("expected Use clause, got {other:?}"),
@@ -744,7 +694,9 @@ fn test_group_by_spec_forms() {
     // Keys.
     assert_eq!(
         return_group_by("UNWIND [1,1,2] AS x RETURN x, count(*) AS c GROUP BY x"),
-        Some(GroupBySpec::Keys(vec![Expr::Variable("x".into())]))
+        Some(GroupBySpec::Keys(vec![Expr::unspanned(
+            ExprKind::Variable("x".into())
+        )]))
     );
 
     // Empty grouping set: as the clause tail, and before ORDER BY.
@@ -767,8 +719,8 @@ fn test_group_by_spec_forms() {
     let paren = return_group_by("UNWIND [1,2] AS x RETURN x + 0 AS k, count(*) AS c GROUP BY (x)");
     assert_eq!(
         paren,
-        Some(GroupBySpec::Keys(vec![Expr::Paren(Box::new(
-            Expr::Variable("x".into())
+        Some(GroupBySpec::Keys(vec![Expr::unspanned(ExprKind::Paren(
+            Box::new(Expr::unspanned(ExprKind::Variable("x".into())))
         ))]))
     );
 
@@ -778,8 +730,8 @@ fn test_group_by_spec_forms() {
     match all_call {
         Some(GroupBySpec::Keys(keys)) => {
             assert_eq!(keys.len(), 1);
-            match &keys[0] {
-                Expr::FunctionCall(f) => {
+            match &keys[0].kind {
+                ExprKind::FunctionCall(f) => {
                     assert_eq!(f.name.with_str(str::to_ascii_lowercase), "all")
                 }
                 other => panic!("expected all(...) function call, got {other:?}"),

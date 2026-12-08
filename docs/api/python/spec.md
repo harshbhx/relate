@@ -13,7 +13,13 @@ conn.execute("RETURN 1 AS n")
 `relate::Database`. Pass `read_only=True` (`connect`, `Connection`, and
 `Database`) to load once and refuse writes and checkpoints (ADR-0136) — a
 missing store is an error; the default stays writable and creates a missing
-store at open. Pass `preview="name[,name]"` (`connect`, `Connection`, and
+store at open. A native **directory** store admits one writer plus any
+number of `read_only=True` readers in other processes; a single-file
+**`.rl`** bundle admits one process at a time (ADR-0136), so a read-only open
+beside a live writer raises the engine's storage error with the message
+`storage locked: <path>` (kind `StorageError`, not retryable) and succeeds
+only once the writer closes — use a directory store when a reader must run
+beside a long-lived writer. Pass `preview="name[,name]"` (`connect`, `Connection`, and
 `Database`; keyword-only) for the typed preview opt-in (ADR-0719) — the
 same grammar as `RELATE_PREVIEW`, unioned once at the open with the
 variable and the store-committed `relate.yaml` `preview:` list (for a
@@ -22,8 +28,10 @@ beside the bundle and renames it `relate.loaded.yaml`; `read_only=True`
 ignores it); a bad name fails the construction with the engine's
 fail-closed error, and the opt-in survives `reset()`. `SHOW SETTINGS` reports the resolved
 rows (`relate.preview.<name>`, enabled features only).
-`close`,
-`reset`, `flush`, and dropping a read-only handle skip checkpoint.
+`reset`, `flush`, and dropping a read-only handle skip checkpoint; `close()` takes the
+ADR-0646 close shape, so a writable open + close with nothing pending writes no byte.
+A write statement on a read-only connection raises `WriteOnReadOnlyAccessDatabase` at the
+statement, in auto-commit and inside an explicit transaction alike (the refusal fails that transaction: roll it back).
 Empty directories honor `RELATE_SNAPSHOT_FORMAT`.
 See the user book [Python Library](../../reference/python-library.md).
 
@@ -126,15 +134,16 @@ type whenever that type carries it losslessly:
 | `DURATION` | `relate.Duration`, always (see above) |
 
 Otherwise — sub-microsecond nanoseconds (stdlib temporals hold whole
-microseconds), or an IANA zone name (stdlib `datetime` holds a fixed offset
-only) — the value arrives as `relate.Temporal`:
+microseconds), or a named zone id, an IANA region or a `UTC`/`GMT`-prefixed
+zone such as `UTC` (stdlib `datetime` holds a fixed offset only) — the
+value arrives as `relate.Temporal`:
 
 | Member | Meaning |
 | --- | --- |
 | `.text` | the engine's canonical ISO-8601 rendering, verbatim; also what `str()` returns |
 | `.kind` | the engine's kind name: `"datetime"`, `"localdatetime"` or `"time"` |
 | `.nanosecond` | sub-second nanoseconds, 0–999 999 999 |
-| `.zone_name` | the IANA zone name (e.g. `"Europe/Stockholm"`), or `None` |
+| `.zone_name` | the named-zone id (e.g. `"Europe/Stockholm"`, `"UTC"`), or `None` |
 | `.offset_seconds` | the UTC offset in seconds, or `None` for an offset-free value |
 | `.to_native()` | the stdlib value, floored to microseconds and (for a named zone) reduced to its offset — the lossy projection this type exists to avoid |
 
@@ -143,6 +152,12 @@ canonical text, which is the engine's own equality for these kinds (a named
 zone never equals the offset it denotes, while `Z` equals `+00:00` — both
 render `Z`). `Temporal` is a result type: to pass a temporal as a parameter,
 use the stdlib types above.
+
+A `DATE`, `LOCAL_DATETIME` or `DATETIME` whose year lies outside the stdlib's
+`1..=9999` (year 0, negative years, and far years such as `+10000-01-01`, up
+to the engine's ±999999999) arrives as a `str`: the engine's canonical
+ISO-8601 rendering, signed beyond four digits (`"+10000-01-01"`). One rule
+covers every such year, whether or not the engine's date library holds it.
 
 ```python
 import relate
@@ -312,9 +327,11 @@ are stamped at the end of execution):
   peak_output_rows_bytes, peak_scratch_bytes, peak_wal_bytes}` — the batch
   counters and per-batch peaks), and the operator-specific counter groups,
   each only when its operator ran on the node: `vector_scan`
-  (`{matrix, value_scan}`: the vector scans by the path that served each —
-  the packed matrix of ADR-0705 or the value sweep it declined to, so
-  `{matrix: 0, value_scan: 1}` says the matrix declined), `expand_into`
+  (`{value_scan, companion}`: the vector scans by the path that served each —
+  the binary companion of ADR-0424 (approximate ids, exact scores, recall set
+  by the expansion factor, ADR-0801), or the exact value sweep it declines to,
+  so `{value_scan: 1, companion: 0}` says the companion declined; the packed
+  matrix was deleted, ADR-0786), `expand_into`
   (`{probes, reversed}`) and `hash_join`
   (`{build_rows, probe_rows, semi_mask_rejected}`)
   (`batched` says whether the operator ran the ADR-0468 batch
@@ -487,6 +504,27 @@ a positional list; `consume()` is the usual source of a summary. The DB-API
 `Cursor` does not
 surface the native `QueryResult` itself; the summary carries its
 statement metadata.
+
+## Statement classification (ADR-0773)
+
+`Connection.classify(statement, parameters=None)` plans a statement
+**without executing it** and returns the `EXPLAIN` run's result shape as
+a `ResultSummary` — the plan-derived `query_type`, the structured `plan`
+and the plan-time `notifications`, no rows. The statement is classified
+**as sent**: no `EXPLAIN` keyword is wrapped around the caller's text, so
+a syntax error raises the same mapped exception `execute` reports for it
+(the caller's own statement, caret at the caller's own column).
+`parameters` binds exactly as `execute`'s, so the plan is the run's.
+Nothing executes under any preamble: `classify("PROFILE CREATE (n)")`
+answers query type `"w"` and leaves the graph untouched, and a
+caller-typed `EXPLAIN` classifies its inner statement. Classification
+never opens a transaction (with `autocommit` off, no transaction begins).
+
+The native `Database.classify(query, params=None)` mirrors
+`Database.execute` and returns the native `QueryResult` (its `columns`
+and `data` empty, `query_type` / `plan` / `notifications` populated).
+
+See [`examples/classify.py`](examples/classify.py).
 
 ## Threading
 

@@ -27,8 +27,8 @@ use relate_ir::{Direction, NodePattern, PathPattern};
 use crate::ctx::ExecCtx;
 use crate::overlay::ExecGraph;
 use crate::pattern_walk::{
-    bind_path_length, bind_pattern_node, node_candidates, rel_list_binding, Binding, PathRow,
-    RelFilter, RelHop, Selection, UsedRels, VarWalk, WalkLadder,
+    bind_path_length, bind_pattern_node, node_candidates_for_want, rel_list_binding, Binding,
+    PathRow, RelFilter, RelHop, Selection, UsedRels, VarWalk, WalkLadder,
 };
 use crate::row::Row;
 
@@ -169,6 +169,18 @@ pub(crate) fn match_resolved_path(
     // The used-set enters in its set form (the caller's pattern-chain
     // carrier) and walks in its arena form from here down.
     let used = UsedRels::from_set(&used);
+    if residual.conjuncts.is_empty()
+        && super::morsel_two_hop_intersect::try_walk_two_hop_csr_intersect(
+            ctx,
+            path,
+            rel_filters,
+            &row,
+            &used,
+            sink,
+        )?
+    {
+        return Ok(());
+    }
     // LABS-801: the path's rel-type filters arrive resolved — the caller
     // (the clause's pattern loop) builds them once per pattern, not per
     // row; every hop below filters the adjacency by interned id.
@@ -198,7 +210,15 @@ pub(crate) fn match_resolved_path(
     // gate, and the cheapest-start fallback — in one place
     // (exec/pivot.rs, beside the two selections it orchestrates):
     // `None` is the index-0 forward walk.
-    let selection = choose_start(graph, path, &row, params, residual.conjuncts, &seek);
+    let selection = choose_start(
+        graph,
+        path,
+        &row,
+        params,
+        residual.conjuncts,
+        &seek,
+        Some(plans),
+    );
     // LABS-369: record the start this walk chose (the clause's first walk
     // wins; `pivot::walk_start` owns the metric-vocabulary mapping).
     super::record_walk_start(pivot::walk_start(selection.as_ref(), &seek));
@@ -323,12 +343,16 @@ pub(crate) fn match_node(
         ..
     } = *pm;
     let np = &path.nodes[idx];
+    let start_scan = idx == 0 && path.rels.is_empty();
     let candidates = match forced {
         Some(id) => match forced_candidate(np, probe, id) {
             Some(ids) => ids,
             None => return Ok(()),
         },
-        None => node_candidates(graph, np, &row, params, residual.conjuncts)?,
+        None => {
+            let plain_want = start_scan.then(|| sink.plain_want()).flatten();
+            node_candidates_for_want(graph, np, &row, params, residual.conjuncts, plain_want)?
+        }
     };
     // The residual's ready conjuncts, derived once for the whole candidate
     // loop (every candidate binds the same names before the residual
@@ -354,10 +378,7 @@ pub(crate) fn match_node(
     // the candidates ascend strictly (checked, never assumed — an index seek
     // or a bound start need not), so no later id enters the window.
     let id_ordered_var = np.variable.as_ref().filter(|_| {
-        idx == 0
-            && path.rels.is_empty()
-            && forced.is_none()
-            && candidates.windows(2).all(|pair| pair[0] < pair[1])
+        start_scan && forced.is_none() && candidates.windows(2).all(|pair| pair[0] < pair[1])
     });
     for id in candidates {
         graph.cancel_tick()?;
