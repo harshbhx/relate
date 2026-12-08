@@ -1,0 +1,40 @@
+name: fork-check-1449
+on:
+  push:
+    branches: [fix/1449-point-seek-plan]
+  workflow_dispatch:
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  DO_NOT_TRACK: "1"
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: fmt
+        run: |
+          cargo fmt --all
+          git diff --stat
+          git diff > fmt.diff
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fmt-diff
+          path: fmt.diff
+      - name: fmt must be clean
+        run: test ! -s fmt.diff
+      - name: unit tests (plan_node)
+        run: cargo test -p relate --lib plan_node
+      - name: integration (new + neighbours)
+        run: |
+          cargo test -p relate --test integration explain_point_seek
+          cargo test -p relate --test integration point_index
+          cargo test -p relate --test integration explain_profile
+          cargo test -p relate --test integration notifications
+          cargo test -p relate --test integration index_hint_validation
+      - name: clippy
+        run: cargo clippy -p relate -p relate-executor --all-targets -- -D warnings
