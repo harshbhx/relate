@@ -53,6 +53,13 @@ jobs:
           test "$want" = "$got"
           chmod +x bin/relate bin-main/relate
           bin/relate --version; bin-main/relate --version
+      - name: Download the 1.5.0 CLI
+        run: |
+          set -euo pipefail
+          mkdir -p bin150; base="https://github.com/relatedb/relate/releases/download/v1.5.0"
+          curl -sSfL -o bin150/relate "$base/relate-linux-amd64"; curl -sSfL -o SHA256SUMS150 "$base/SHA256SUMS"
+          want=$(awk '$2 == "relate-linux-amd64" || $2 == "*relate-linux-amd64" {print $1}' SHA256SUMS150)
+          test "$want" = "$(sha256sum bin150/relate | cut -d' ' -f1)"; chmod +x bin150/relate; bin150/relate --version
       - name: Python package
         run: |
           python3 -m venv py && py/bin/pip install --quiet relate-db==1.6.0 && py/bin/pip list 2>/dev/null | grep -i relate
