@@ -1,0 +1,138 @@
+name: fork-check - no snapshot rewrite on read
+# Scratch workflow for the fork only: it sits one commit above the fix
+# branch fix/no-snapshot-rewrite-on-read and is never part of it.
+#   fix     - rustfmt, the new and changed tests, every relate-storage unit
+#             test, clippy on relate-storage, and the engine's storage tests
+#   before  - the new regression test on upstream main without the fix:
+#             it must fail on the open-time migration
+#   e2e     - the 1.5.0 -> newer-CLI reproduction, with a CLI built from
+#             the fix in place of 1.6.0
+on:
+  push:
+    branches: [ci/no-snapshot-rewrite-on-read]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_TERM_COLOR: never
+  RELATE_TELEMETRY: "off"
+  DO_NOT_TRACK: "1"
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: rustup component add rustfmt clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: fix
+      - name: rustfmt
+        run: |
+          cargo fmt --all
+          git diff --exit-code -- relate/
+      - name: New and changed tests
+        run: >-
+          cargo test -p relate-storage --lib --
+          a_clean_legacy_store_stays_byte_identical_until_a_commit_publishes
+          wal::tests::legacy_base
+          a_legacy_json_value_encoding_upgrades_at_its_first_checkpoint
+          a_v7_residual_vector_store_migrates_to_v9
+          content_mismatched_value_encoding_migrates_to_the_contents_version
+          open_migrates_v1_and_v2_manifest_stores_then_takes_zero_hops
+          crash_between_payload_write_and_manifest_publish_remigrates_identically
+      - name: Every relate-storage unit test
+        run: cargo test -p relate-storage --lib
+      - name: clippy relate-storage (all targets)
+        run: cargo clippy -p relate-storage --all-targets -- -D warnings
+      - name: Engine storage tests (golden stores, recovery, wide format, ontology store)
+        run: |
+          cargo test -p relate --test golden_stores
+          cargo test -p relate --test ontology_store
+          cargo test -p relate --test integration -- json_snapshot_recovery parquet_wide_format_facade recovery_fails_closed db_checkpoint_procedure
+
+  before:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: before
+      - name: Upstream main plus only the new test file (no fix)
+        run: |
+          fix=$(git rev-parse HEAD~1)
+          git checkout -q HEAD~2
+          git log --oneline -1
+          git checkout -q "$fix" -- relate/relate-storage/src/tests/migrate.rs
+          git status --short
+      - name: Build the test binary
+        run: cargo test -p relate-storage --lib --no-run
+      - name: The new test fails without the fix
+        run: |
+          set +e
+          cargo test -p relate-storage --lib -- a_clean_legacy_store_stays_byte_identical_until_a_commit_publishes 2>&1 | tee before.log
+          status=${PIPESTATUS[0]}
+          set -e
+          test "$status" -ne 0
+          grep -q "nothing to publish, nothing migrated" before.log
+          echo "ok  without the fix the open migrates the clean legacy store and the test fails"
+
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: e2e
+      - name: Build the CLI from the fix
+        run: cargo build -p relate-cli --no-default-features --features parquet
+      - name: Download the 1.5.0 CLI (release asset, checked against SHA256SUMS)
+        run: |
+          set -euo pipefail
+          v=1.5.0
+          base="https://github.com/relatedb/relate/releases/download/v$v"
+          mkdir -p "relate-$v"
+          curl -sSfL -o "relate-$v/relate-linux-amd64" "$base/relate-linux-amd64"
+          curl -sSfL -o "relate-$v/SHA256SUMS" "$base/SHA256SUMS"
+          want=$(awk '$2 == "relate-linux-amd64" || $2 == "*relate-linux-amd64" {print $1}' "relate-$v/SHA256SUMS")
+          got=$(sha256sum "relate-$v/relate-linux-amd64" | cut -d' ' -f1)
+          test -n "$want" && test "$want" = "$got"
+          mv "relate-$v/relate-linux-amd64" "relate-$v/relate"
+          chmod +x "relate-$v/relate"
+      - name: The reproduction, with the fixed CLI in place of 1.6.0
+        run: |
+          set -euo pipefail
+          R150=./relate-1.5.0/relate
+          RFIX=./target/debug/relate
+          Q='MATCH (n:Item) RETURN count(n) AS n'
+          hash() { sha256sum "$1" | cut -c1-16; }
+          $R150 --version
+          $RFIX --version
+
+          echo "== 1. Relate 1.5.0 writes a tiny store"
+          $R150 -d store.rl "CREATE (:Item {i: 1})-[:NEXT]->(:Item {i: 2})"
+          before=$(hash store.rl); echo "store.rl $before"
+
+          echo "== 2. The fixed CLI runs one read query, without --read-only"
+          $RFIX -d store.rl "$Q"
+          echo "store.rl $(hash store.rl)"
+          test "$(hash store.rl)" = "$before" && echo "ok  the read left the file byte-identical"
+          $R150 -d store.rl --read-only "$Q" && echo "ok  1.5.0 still opens it"
+
+          echo "== 3. A write through the fixed CLI still upgrades the store"
+          $RFIX -d store.rl "CREATE (:Item {i: 3})"
+          test "$(hash store.rl)" != "$before" && echo "ok  the write rewrote the file"
+          set +e
+          out=$($R150 -d store.rl --read-only "$Q" 2>&1); status=$?
+          set -e
+          echo "$out"
+          test "$status" -ne 0 && echo "$out" | grep -q "unsupported snapshot version 9" \
+            && echo "ok  1.5.0 now refuses it, as after any upgrade"
+          $RFIX -d store.rl --read-only "$Q"
