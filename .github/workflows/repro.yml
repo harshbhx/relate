@@ -1,0 +1,84 @@
+name: repro - a read query under 1.6.0 upgrades a 1.5.0 store
+# Reproduction for an issue on relatedb/relate: a 1.6.0 CLI session that
+# runs only a MATCH ... RETURN, without --read-only, rewrites a store
+# written by 1.5.0 at the new snapshot version, which 1.5.0 then refuses.
+# With --read-only the file stays byte-identical. The run is green when
+# every step below behaves as described.
+on:
+  workflow_dispatch:
+  push:
+    branches: [repro/snapshot-upgrade-on-read]
+permissions:
+  contents: read
+jobs:
+  repro:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      RELATE_TELEMETRY: "off"
+    steps:
+      - name: Download the 1.5.0 and 1.6.0 CLIs (release assets, checked against SHA256SUMS)
+        run: |
+          set -euo pipefail
+          for v in 1.5.0 1.6.0; do
+            mkdir -p "relate-$v"
+            base="https://github.com/relatedb/relate/releases/download/v$v"
+            curl -sSfL -o "relate-$v/relate-linux-amd64" "$base/relate-linux-amd64"
+            curl -sSfL -o "relate-$v/SHA256SUMS" "$base/SHA256SUMS"
+            want=$(awk '$2 == "relate-linux-amd64" || $2 == "*relate-linux-amd64" {print $1}' "relate-$v/SHA256SUMS")
+            got=$(sha256sum "relate-$v/relate-linux-amd64" | cut -d' ' -f1)
+            test -n "$want" && test "$want" = "$got"
+            mv "relate-$v/relate-linux-amd64" "relate-$v/relate"
+            chmod +x "relate-$v/relate"
+            "relate-$v/relate" --version
+          done
+
+      - name: Install relate-db 1.5.0 (the Python package) in a venv
+        run: |
+          set -euo pipefail
+          python3 -m venv py150
+          py150/bin/pip install --quiet relate-db==1.5.0
+          py150/bin/pip show relate-db | grep -E '^(Name|Version):'
+
+      - name: Reproduce
+        run: |
+          set -euo pipefail
+          R150=./relate-1.5.0/relate
+          R160=./relate-1.6.0/relate
+          Q='MATCH (n:Item) RETURN count(n) AS n'
+          hash() { sha256sum "$1" | cut -c1-16; }
+
+          echo "== 1. Relate 1.5.0 writes a tiny store, copied to two files"
+          $R150 -d base.rl "CREATE (:Item {i: 1})-[:NEXT]->(:Item {i: 2})"
+          cp base.rl plain.rl
+          cp base.rl readonly.rl
+          before=$(hash base.rl)
+          echo "base.rl     $before"
+
+          echo "== 2. Relate 1.6.0 runs one read query on each copy: without and with --read-only"
+          $R160 -d plain.rl "$Q"
+          $R160 -d readonly.rl --read-only "$Q"
+          echo "plain.rl    $(hash plain.rl)   (1.6.0, no --read-only)"
+          echo "readonly.rl $(hash readonly.rl)   (1.6.0, --read-only)"
+
+          echo "== 3. Relate 1.5.0 reads each copy again"
+          echo "-- readonly.rl, 1.5.0 CLI:"
+          $R150 -d readonly.rl --read-only "$Q"
+          echo "-- plain.rl, 1.5.0 CLI:"
+          set +e
+          out=$($R150 -d plain.rl --read-only "$Q" 2>&1); status=$?
+          set -e
+          echo "$out"; echo "(exit $status)"
+          echo "-- plain.rl, relate-db 1.5.0 (Python):"
+          set +e
+          pyout=$(py150/bin/python -c 'import relate; relate.connect("plain.rl", read_only=True).close(); print("opened")' 2>&1); pystatus=$?
+          set -e
+          echo "$pyout" | tail -n 1; echo "(exit $pystatus)"
+
+          echo "== Checks"
+          test "$(hash readonly.rl)" = "$before" && echo "ok  --read-only left the file byte-identical"
+          test "$(hash plain.rl)" != "$before" && echo "ok  the read query without --read-only rewrote the file"
+          test "$status" -ne 0 && echo "$out" | grep -q "unsupported snapshot version 9" \
+            && echo "ok  the 1.5.0 CLI now refuses it: unsupported snapshot version 9"
+          test "$pystatus" -ne 0 && echo "$pyout" | grep -q "unsupported snapshot version 9" \
+            && echo "ok  relate-db 1.5.0 now refuses it: unsupported snapshot version 9"
