@@ -5,14 +5,43 @@ on:
     branches: [repro/explore]
 permissions:
   contents: read
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: never
+  RELATE_TELEMETRY: "off"
+  DO_NOT_TRACK: "1"
 jobs:
-  explore:
+  build:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    env:
-      RELATE_TELEMETRY: "off"
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        id: bin
+        with:
+          path: bin-main
+          key: relate-main-60e59498d922cb70c1495488419201e878942061
+      - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8
+        if: steps.bin.outputs.cache-hit != 'true'
+      - uses: Swatinem/rust-cache@v2
+        if: steps.bin.outputs.cache-hit != 'true'
+      - name: Build relate-cli from main 60e5949 (the scratch commits above it touch only .github and .hunt)
+        if: steps.bin.outputs.cache-hit != 'true'
+        run: |
+          cargo build --release -p relate-cli
+          mkdir -p bin-main && cp target/release/relate bin-main/relate
+      - run: bin-main/relate --version
+  probe:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache/restore@v4
+        with:
+          path: bin-main
+          key: relate-main-60e59498d922cb70c1495488419201e878942061
+          fail-on-cache-miss: true
       - name: Download the 1.6.0 CLI (checked against SHA256SUMS)
         run: |
           set -euo pipefail
@@ -22,8 +51,8 @@ jobs:
           want=$(awk '$2 == "relate-linux-amd64" || $2 == "*relate-linux-amd64" {print $1}' SHA256SUMS)
           got=$(sha256sum bin/relate | cut -d' ' -f1)
           test "$want" = "$got"
-          chmod +x bin/relate
-          ./bin/relate --version
+          chmod +x bin/relate bin-main/relate
+          bin/relate --version; bin-main/relate --version
       - name: Python package
         run: |
           python3 -m venv py && py/bin/pip install --quiet relate-db==1.6.0 && py/bin/pip list 2>/dev/null | grep -i relate
