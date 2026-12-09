@@ -1,0 +1,69 @@
+name: repro-1449 - POINT-index plan on main
+# Scratch workflow for the fork only: runs the relatedb/relate#1449
+# reproduction against Python bindings built from upstream main (MAIN_SHA),
+# and against the released relate-db 1.6.0 wheel for comparison.
+on:
+  push:
+    branches: [repro/1449-on-main]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  MAIN_SHA: ec6a30b60743f8026d6055a86e087d80f7517fab
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: never
+  RELATE_TELEMETRY: "off"
+  DO_NOT_TRACK: "1"
+jobs:
+  main:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: scratch
+      - uses: actions/checkout@v4
+        with:
+          repository: relatedb/relate
+          ref: ${{ env.MAIN_SHA }}
+          path: relate
+      - name: The checkout is upstream main at MAIN_SHA
+        run: |
+          git -C relate log -1 --format='%H %s'
+          test "$(git -C relate rev-parse HEAD)" = "$MAIN_SHA"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: relate
+      - name: Build the relate-db wheel from main (maturin, corpus profile)
+        run: |
+          python -m venv venv
+          venv/bin/pip install --quiet maturin
+          rm -rf dist
+          cd relate/surfaces/relate-python
+          ../../../venv/bin/maturin build --profile corpus --out "$GITHUB_WORKSPACE/dist"
+          ls -l "$GITHUB_WORKSPACE/dist"
+      - name: Install the wheel
+        run: |
+          venv/bin/pip install --quiet --force-reinstall dist/relate_db-*.whl
+          venv/bin/pip show relate-db | head -2
+      - name: The #1449 reproduction on main
+        run: venv/bin/python scratch/repro_1449.py
+
+  released:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install relate-db 1.6.0 from PyPI
+        run: |
+          python -m venv venv
+          venv/bin/pip install --quiet relate-db==1.6.0
+          venv/bin/pip show relate-db | head -2
+      - name: The #1449 reproduction on 1.6.0
+        run: venv/bin/python repro_1449.py
