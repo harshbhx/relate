@@ -1,7 +1,7 @@
 name: repro-1449 - POINT-index plan on main
 # Scratch workflow for the fork only: runs the relatedb/relate#1449
 # reproduction against Python bindings built from upstream main (MAIN_SHA),
-# and against the released relate-db 1.6.0 wheel for comparison.
+# and against the released relate-db 1.5.0 and 1.6.0 wheels for comparison.
 on:
   push:
     branches: [repro/1449-on-main]
@@ -55,15 +55,20 @@ jobs:
   released:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ["1.5.0", "1.6.0"]
+    name: released ${{ matrix.version }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install relate-db 1.6.0 from PyPI
+      - name: Install relate-db ${{ matrix.version }} from PyPI
         run: |
           python -m venv venv
-          venv/bin/pip install --quiet relate-db==1.6.0
+          venv/bin/pip install --quiet "relate-db==${{ matrix.version }}"
           venv/bin/pip show relate-db | head -2
-      - name: The #1449 reproduction on 1.6.0
+      - name: The #1449 reproduction on ${{ matrix.version }}
         run: venv/bin/python repro_1449.py

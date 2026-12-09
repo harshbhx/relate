@@ -25,6 +25,8 @@ q_bbox = ("MATCH (c:City) WHERE point.withinBBox(c.location, point({latitude: 39
 q_bound = ("MATCH (h:Hub {name: 'nyc'}) MATCH (c:City) WHERE point.distance(c.location, h.location) <= 100000 "
            "RETURN count(c) AS n")
 q_range = "MATCH (t:Town) WHERE t.pop < 28 RETURN count(t) AS n"
+q_rows = q.replace("RETURN count(c) AS n", "RETURN c.location AS loc")
+q_range_rows = "MATCH (t:Town) WHERE t.pop < 28 RETURN t.pop AS p"
 
 
 def ms(stmt=q):
@@ -55,6 +57,7 @@ db.execute("CREATE POINT INDEX city_loc FOR (c:City) ON (c.location)")
 print("with index: ", ms())
 show("EXPLAIN", "EXPLAIN " + q)
 show("PROFILE", "PROFILE " + q)
+show("PROFILE, returning the rows instead of count(c)", "PROFILE " + q_rows)
 print("<= rows:", ms(q_le))
 show("EXPLAIN, <=", "EXPLAIN " + q_le)
 print("withinBBox rows:", ms(q_bbox))
@@ -65,3 +68,4 @@ db.execute("CREATE RANGE INDEX town_pop FOR (t:Town) ON (t.pop)")
 print("RANGE control rows:", ms(q_range))
 show("RANGE control: EXPLAIN", "EXPLAIN " + q_range)
 show("RANGE control: PROFILE", "PROFILE " + q_range)
+show("RANGE control: PROFILE, returning the rows", "PROFILE " + q_range_rows)
