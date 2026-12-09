@@ -289,3 +289,36 @@ fn test_non_string_param_key_error_is_dbapi_worded() {
         );
     });
 }
+
+#[test]
+fn test_lone_surrogate_str_param_raises_instead_of_being_replaced() {
+    with_py(|py| {
+        // os.fsdecode(b"a\xffb") under surrogateescape: a str with no UTF-8 form.
+        let bad = py.eval(c"'a\\udcffb'", None, None).unwrap();
+        let err = py_to_cypher_value(&bad).unwrap_err();
+        assert!(
+            err.is_instance_of::<pyo3::exceptions::PyUnicodeEncodeError>(py),
+            "expected UnicodeEncodeError, got: {err}"
+        );
+
+        // The same str nested in a list and as a map value.
+        let nested = py.eval(c"[{'k': 'a\\udcffb'}]", None, None).unwrap();
+        let err = py_to_cypher_value(&nested).unwrap_err();
+        assert!(err.is_instance_of::<pyo3::exceptions::PyUnicodeEncodeError>(py));
+
+        // As a map key or a parameter name it keeps its own error, not the
+        // "must be strings" TypeError meant for non-str keys.
+        let key = py.eval(c"{'a\\udcffb': 1}", None, None).unwrap();
+        let err = py_to_cypher_value(&key).unwrap_err();
+        assert!(err.is_instance_of::<pyo3::exceptions::PyUnicodeEncodeError>(py));
+        let err = py_params_to_cypher(&key).unwrap_err();
+        assert!(err.is_instance_of::<pyo3::exceptions::PyUnicodeEncodeError>(py));
+
+        // A valid non-BMP str still converts unchanged.
+        let ok = py.eval(c"'a\\U0001F600b'", None, None).unwrap();
+        match py_to_cypher_value(&ok).unwrap() {
+            CypherValue::Str(s) => assert_eq!(s, "a\u{1F600}b"),
+            other => panic!("expected Str, got {}", other.type_name()),
+        }
+    });
+}

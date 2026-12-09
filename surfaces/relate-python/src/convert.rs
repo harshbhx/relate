@@ -385,6 +385,27 @@ pub(super) fn py_type_name(obj: &Bound<'_, PyAny>) -> String {
         .unwrap_or_else(|_| "unknown".to_string())
 }
 
+/// A Python `str` as an owned Rust string. A `str` holding a lone surrogate
+/// (`"\udcff"`, as `os.fsdecode` yields for an undecodable byte under
+/// `surrogateescape`) has no UTF-8 form: it raises `UnicodeEncodeError`, as
+/// `sqlite3` does, rather than reaching the engine as U+FFFD characters.
+fn py_str_to_string(s: &Bound<'_, PyString>) -> PyResult<String> {
+    s.to_cow().map(std::borrow::Cow::into_owned)
+}
+
+/// A dict key that must be a `str`: any other key type is the caller's
+/// `TypeError` (worded with `what`); a `str` that cannot be UTF-8 encoded
+/// keeps its own `UnicodeEncodeError`.
+fn py_key_to_string(key: &Bound<'_, PyAny>, what: &str) -> PyResult<String> {
+    match key.cast::<PyString>() {
+        Ok(s) => py_str_to_string(s),
+        Err(_) => Err(PyTypeError::new_err(format!(
+            "{what}, got a key of type '{}'",
+            py_type_name(key)
+        ))),
+    }
+}
+
 /// Validate and convert the `params` argument of `execute` /
 /// `execute_arrow` (ADR-0219): it must be a dict with string keys. Errors
 /// are worded for DB-API callers (the Python layer maps `TypeError` to
@@ -400,12 +421,7 @@ pub(super) fn py_params_to_cypher(
     })?;
     let mut params = HashMap::new();
     for (key, value) in dict.iter() {
-        let k: String = key.extract().map_err(|_| {
-            PyTypeError::new_err(format!(
-                "query parameter keys must be strings, got a key of type '{}'",
-                py_type_name(&key)
-            ))
-        })?;
+        let k = py_key_to_string(&key, "query parameter keys must be strings")?;
         let v = py_to_cypher_value(&value)?;
         params.insert(k, v);
     }
@@ -640,7 +656,7 @@ fn py_to_cypher_value_at(obj: &Bound<'_, PyAny>, walk: &mut Walk) -> PyResult<Cy
         return Ok(CypherValue::Float(f.extract::<f64>()?));
     }
     if let Ok(s) = obj.cast::<PyString>() {
-        return Ok(CypherValue::Str(s.to_string()));
+        return Ok(CypherValue::Str(py_str_to_string(s)?));
     }
     if let Some(temporal) = try_temporal(obj)? {
         return Ok(temporal);
@@ -679,12 +695,7 @@ fn py_to_cypher_value_at(obj: &Bound<'_, PyAny>, walk: &mut Walk) -> PyResult<Cy
         return walk.enter(obj, |walk| {
             let mut map = IndexMap::new();
             for (k, v) in dict.iter() {
-                let key: String = k.extract().map_err(|_| {
-                    PyTypeError::new_err(format!(
-                        "map keys must be strings, got a key of type '{}'",
-                        py_type_name(&k)
-                    ))
-                })?;
+                let key = py_key_to_string(&k, "map keys must be strings")?;
                 map.insert(key, py_to_cypher_value_at(&v, walk)?);
             }
             Ok(CypherValue::Map(map))
