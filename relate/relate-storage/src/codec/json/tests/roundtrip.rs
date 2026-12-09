@@ -216,11 +216,12 @@ fn uuid_property_roundtrips_at_value_encoding_6() {
     assert_eq!(loaded.node(1).unwrap().properties["u"], Value::Uuid(UUID));
 }
 
-/// Content-mismatched markers (ADR-0120 §8) are readable; migrate-on-open
-/// on a durable store normalizes the marker to the content's version
-/// without losing the document. The crafted stores edit the durable form
-/// the way a writer that maintains the ADR-0481 mirror would — content
-/// and `.relate/schema/` mirror moving together — because the
+/// Content-mismatched markers (ADR-0120 §8) are readable; a writable open
+/// with nothing to publish leaves them as they are, and the first
+/// checkpoint on a durable store normalizes the marker to the content's
+/// version without losing the document. The crafted stores edit the
+/// durable form the way a writer that maintains the ADR-0481 mirror would
+/// — content and `.relate/schema/` mirror moving together — because the
 /// open-time drift guard (ADR-0481 §4) refuses a durable form whose
 /// schema content and mirror disagree, before any migration runs.
 #[test]
@@ -262,20 +263,31 @@ fn content_mismatched_value_encoding_migrates_to_the_contents_version() {
         ONTOLOGY_DOC.as_bytes(),
     )
     .unwrap();
-    let crate::OpenedStore { report, .. } =
-        crate::open_store_with_report::<relate_executor::Graph>(
-            &target,
-            relate_core::Error::WAL_PAYLOAD_CAP_BYTES,
-        )
-        .unwrap();
-    assert_eq!(
-        report.migrations.migration(),
-        Some((
-            crate::version::Subsystem::ValueEncoding,
-            4,
-            crate::version::value_encoding::ONTOLOGY_VERSION
-        ))
+    let opened = crate::open_store_with_report::<relate_executor::Graph>(
+        &target,
+        relate_core::Error::WAL_PAYLOAD_CAP_BYTES,
+    )
+    .unwrap();
+    let crate::OpenedStore { store, report } = opened;
+    assert!(
+        report.migrations.migration().is_none(),
+        "nothing to publish, nothing migrated: {}",
+        report.migrations
     );
+    let raw = crate::snapshot::get_object(&target, GRAPH_JSON).unwrap();
+    let data: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(
+        data["value_encoding"], 4,
+        "left as it is until a checkpoint"
+    );
+    crate::checkpoint_with_lsn(
+        &target,
+        &store.graph,
+        store.wal.lsn,
+        store.ontology.as_deref(),
+    )
+    .unwrap();
+    drop(store);
     let ontology = load_with_checkpoint_lsn::<relate_executor::Graph>(&target)
         .unwrap()
         .ontology;
@@ -300,20 +312,31 @@ fn content_mismatched_value_encoding_migrates_to_the_contents_version() {
         .vfs()
         .remove_file(crate::schema_files::ONTOLOGY_JSON_FILE)
         .unwrap();
-    let crate::OpenedStore { report, .. } =
-        crate::open_store_with_report::<relate_executor::Graph>(
-            &target,
-            relate_core::Error::WAL_PAYLOAD_CAP_BYTES,
-        )
-        .unwrap();
-    assert_eq!(
-        report.migrations.migration(),
-        Some((
-            crate::version::Subsystem::ValueEncoding,
-            5,
-            crate::version::value_encoding::CURRENT_VERSION
-        ))
+    let opened = crate::open_store_with_report::<relate_executor::Graph>(
+        &target,
+        relate_core::Error::WAL_PAYLOAD_CAP_BYTES,
+    )
+    .unwrap();
+    let crate::OpenedStore { store, report } = opened;
+    assert!(
+        report.migrations.migration().is_none(),
+        "nothing to publish, nothing migrated: {}",
+        report.migrations
     );
+    let raw = crate::snapshot::get_object(&target, GRAPH_JSON).unwrap();
+    let data: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(
+        data["value_encoding"], 5,
+        "left as it is until a checkpoint"
+    );
+    crate::checkpoint_with_lsn(
+        &target,
+        &store.graph,
+        store.wal.lsn,
+        store.ontology.as_deref(),
+    )
+    .unwrap();
+    drop(store);
     let ontology = load_with_checkpoint_lsn::<relate_executor::Graph>(&target)
         .unwrap()
         .ontology;

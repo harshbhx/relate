@@ -186,9 +186,10 @@ fn sweep_after_open(target: &StoreTarget) -> Result<()> {
 /// `format_version`, JSON `value_encoding`, or read-only marker) fails open
 /// with every WAL segment byte untouched (ADR-0114 Decision 2).
 ///
-/// A supported-older store is migrated to the current format before the
-/// first query is served (ADR-0127: migrate-on-open, hands-off,
-/// forward-only); see [`open_store_with_report`].
+/// A supported-older store is upgraded to the current format hands-off and
+/// forward-only (ADR-0127): at open when the open has a WAL tail to
+/// publish, otherwise at the first checkpoint that publishes, so an open
+/// that commits nothing leaves it untouched; see [`open_store_with_report`].
 pub fn open_store<G: SnapshotGraph + relate_engine_api::CheckpointDirtyMarks>(
     target: &StoreTarget,
 ) -> Result<(G, Wal)> {
@@ -419,15 +420,20 @@ pub struct ReadonlyStore<G: SnapshotGraph> {
 ///
 /// ADR-0127 Decisions 2–4: one open flow. The codec loaders report the
 /// version marker they decoded, so detection costs no extra I/O; a legacy
-/// marker on a durable VFS is then migrated on the handles already open —
-/// checkpoint at the current format, rotate to a fresh segment with the
-/// current magic, recycle the covered segments. There is no second load,
-/// `Wal::open` or replay. Checkpoint publication follows the manifest-last
-/// tmp/rename rules (ADR-0089/ADR-0092), so a crash mid-migration leaves
-/// the old store intact and the next open re-migrates from scratch.
-/// `:memory:` never migrates (Decision 7). A store with an unreadable
-/// marker (newer binary, unknown magic) fails at the ADR-0114 gate inside
-/// the load, before any byte mutates.
+/// marker on a durable VFS whose WAL holds a tail to publish is then
+/// migrated on the handles already open — checkpoint at the current
+/// format, rotate to a fresh segment with the current magic, recycle the
+/// covered segments. There is no second load, `Wal::open` or replay.
+/// Checkpoint publication follows the manifest-last tmp/rename rules
+/// (ADR-0089/ADR-0092), so a crash mid-migration leaves the old store
+/// intact and the next open re-migrates from scratch. A legacy store with
+/// nothing to publish is left as it is: no byte changes unless the session
+/// commits, and the first checkpoint that publishes writes the current
+/// format (the WAL is fenced so no new record lands in a segment the older
+/// binary reads, `Wal::fence_legacy_base`). `:memory:` never migrates
+/// (Decision 7). A store with an unreadable marker (newer binary, unknown
+/// magic) fails at the ADR-0114 gate inside the load, before any byte
+/// mutates.
 #[doc(hidden)]
 pub fn open_store_with_report<G: SnapshotGraph + relate_engine_api::CheckpointDirtyMarks>(
     target: &StoreTarget,
@@ -485,15 +491,27 @@ pub fn open_store_notifying<G: SnapshotGraph + relate_engine_api::CheckpointDirt
     };
     if let version::SnapshotMarker::Legacy(legacy) = marker {
         if target.is_fully_durable() {
-            migrate_legacy_marker(
-                target,
-                &graph,
-                &mut wal,
-                legacy,
-                ontology.as_deref(),
-                &mut report,
-                &exclusions,
-            )?;
+            if wal.has_uncheckpointed() {
+                migrate_legacy_marker(
+                    target,
+                    &graph,
+                    &mut wal,
+                    legacy,
+                    ontology.as_deref(),
+                    &mut report,
+                    &exclusions,
+                )?;
+            } else {
+                // Nothing to publish: a session that commits nothing
+                // leaves the store byte-identical (ADR-0646), still
+                // readable by the binary that wrote it. The first
+                // checkpoint that publishes writes the current format —
+                // every codec's writer stamps it, and the Parquet writer
+                // re-encodes every part over a legacy manifest
+                // (ADR-0553) — and until then the WAL keeps new records
+                // out of segments the older binary reads.
+                wal.fence_legacy_base();
+            }
         }
     }
     sweep_after_open(target)?;

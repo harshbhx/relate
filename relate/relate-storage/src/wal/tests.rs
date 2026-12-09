@@ -8,6 +8,8 @@ use std::sync::Arc;
 mod encoded;
 #[path = "tests/follow.rs"]
 mod follow;
+#[path = "tests/legacy_base.rs"]
+mod legacy_base;
 #[path = "tests/lifecycle.rs"]
 mod lifecycle;
 #[path = "tests/ontology_magic.rs"]

@@ -10,7 +10,6 @@ use relate_engine_api::RedoOp;
 
 use crate::vfs::{MemoryVfs, Vfs, VfsFile, VfsOpen};
 
-pub(crate) use crate::version::wal::is_ontology_magic;
 /// WAL segment identity header. Shared with native ownership admission so a
 /// segment is recognized by one byte string (ADR-0090). The marker lives in
 /// the store-version registry (ADR-0127); re-exported for existing sites.
@@ -21,6 +20,7 @@ pub use crate::version::wal::CURRENT_MAGIC as MAGIC;
 /// corruption check and tests.
 #[doc(hidden)]
 pub use crate::version::wal::ONTOLOGY_MAGIC;
+pub(crate) use crate::version::wal::{is_ontology_magic, is_write_magic};
 pub const CHECKPOINT_BYTES: u64 = 64 * 1024 * 1024;
 pub const CHECKPOINT_COMMITS: u64 = 10_000;
 
@@ -188,6 +188,13 @@ pub struct Wal {
     /// appended to an `MDBWAL04` segment (ADR-0120 §4); appending one while
     /// this is `MDBWAL03` rotates to a fresh `MDBWAL04` segment first.
     active_magic: [u8; 8],
+    /// Set by a writable open that left a legacy snapshot in place
+    /// ([`Wal::fence_legacy_base`]): until a checkpoint publishes the
+    /// current format, an older binary still reads the store, so a record
+    /// must not land in a segment whose magic that binary also reads. The
+    /// first append on a legacy-magic active segment moves to a fresh
+    /// current-magic segment instead, and the older binary refuses it.
+    legacy_base: bool,
     /// The per-record WAL payload cap this handle enforces (ADR-0650): the
     /// bounded encode and the preflight read it at write admission. The
     /// replay scanner does NOT — its frame-length bound is the segment
@@ -349,7 +356,10 @@ impl Wal {
     ///
     /// ADR-0120 §4: a record carrying an ontology op never lands in an
     /// `MDBWAL03` segment — the WAL first rotates to a fresh `MDBWAL04`
-    /// segment.
+    /// segment. Over a legacy snapshot an open left in place
+    /// (`Wal::fence_legacy_base`), no record lands in a segment under an
+    /// older binary's magic either: the WAL first rotates to a fresh
+    /// current-magic segment.
     pub fn append_preflighted(&mut self, proof: WalPreflight) -> Result<AppendCommitStats> {
         self.ensure_writable()?;
         let WalPreflight {
@@ -363,6 +373,9 @@ impl Wal {
         }
         if encoded.ontology_op() && !is_ontology_magic(&self.active_magic) {
             self.rotate_for_ontology_op()?;
+        }
+        if self.legacy_base && !is_write_magic(&self.active_magic) {
+            self.rotate_off_legacy_magic()?;
         }
         let t0 = Instant::now();
         // The encoding time measured at admission folds into
@@ -684,6 +697,16 @@ impl Wal {
     /// open.
     pub fn set_ontology_held(&mut self, held: bool) {
         self.ontology_held = held;
+    }
+
+    /// Mark the store's published snapshot as legacy: the writable open
+    /// left it in place because it had nothing to publish (ADR-0646), so
+    /// the store stays readable by the older binary that wrote it until a
+    /// checkpoint publishes the current format. From here the first append
+    /// on a segment under an older binary's magic moves to a fresh
+    /// current-magic segment first (see `legacy_base`).
+    pub(crate) fn fence_legacy_base(&mut self) {
+        self.legacy_base = true;
     }
 
     /// Whether this WAL currently creates `MDBWAL04` segments (ADR-0120 §4).

@@ -186,6 +186,9 @@ impl Wal {
             // an ontology op, so keep writing ontology-magic segments.
             ontology_held: is_ontology_magic(&scan.current_magic),
             active_magic: scan.current_magic,
+            // Only a writable open that leaves a legacy snapshot in place
+            // sets it (`Wal::fence_legacy_base`).
+            legacy_base: false,
             source_released: false,
             #[cfg(test)]
             barrier_calls: 0,
