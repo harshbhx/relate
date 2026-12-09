@@ -1,0 +1,91 @@
+name: ci-load-csv-bom
+on:
+  workflow_dispatch:
+  push:
+    branches: [ci/load-csv-utf8-bom]
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_TERM_COLOR: never
+  RELATE_TELEMETRY: "off"
+  DO_NOT_TRACK: "1"
+  BASE: 52a6e77dca79566d0061956d93cb2c2a84be6bc9
+  FIXED_FILES: relate/relate-executor/src/csv/policy.rs
+jobs:
+  fmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal --component rustfmt
+      - run: cargo fmt --all --check
+  clippy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal --component clippy
+      - uses: Swatinem/rust-cache@v2
+        with: { shared-key: clippy-bom }
+      - name: clippy exactly as .sonic/ci.yml lint stage
+        run: |
+          set -ex
+          cargo clippy --workspace --all-targets --exclude relate-python -- -D warnings
+          cargo clippy -p relate-cli --all-targets --no-default-features --features agent -- -D warnings
+          cargo clippy -p relate-cli --all-targets --no-default-features --features minimal -- -D warnings
+          cargo clippy -p relate-cli --all-targets --no-default-features --features serve -- -D warnings
+          cargo clippy -p relate --all-targets --no-default-features -- -D warnings
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
+      - uses: Swatinem/rust-cache@v2
+        with: { shared-key: test-bom }
+      - run: cargo test -p relate --test integration -- load_csv
+      - run: cargo test -p relate-executor
+      - run: cargo test -p relate --test integration
+  test-before:
+    # The new test against upstream main's fold code: it must FAIL there.
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - run: rustup toolchain install "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
+      - uses: Swatinem/rust-cache@v2
+        with: { shared-key: test-before-bom }
+      - run: git checkout "$BASE" -- $FIXED_FILES
+      - name: new test on main (expected to fail)
+        run: |
+          set +e
+          cargo test -p relate --test integration -- a_leading_utf8_byte_order_mark_is_not_part_of_the_first_cell 2>&1 | tail -30
+          rc=${PIPESTATUS[0]}
+          echo "cargo test exit code on main: $rc (non-zero = the test catches the bug)"
+          test "$rc" -ne 0
+  repro:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - run: rustup toolchain install "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
+      - uses: Swatinem/rust-cache@v2
+        with: { shared-key: repro-bom }
+      - name: Build the fix branch CLI
+        run: cargo build -p relate-cli && cp target/debug/relate /tmp/relate-after
+      - name: Build the CLI with the fold files from upstream main (776df727)
+        run: |
+          git checkout "$BASE" -- $FIXED_FILES
+          cargo build -p relate-cli && cp target/debug/relate /tmp/relate-before
+          git checkout HEAD -- $FIXED_FILES
+      - name: BEFORE (main 776df727)
+        run: |
+          /tmp/relate-before --version
+          bash .hunt/repro-bom.sh /tmp/relate-before
+      - name: AFTER (fix branch)
+        run: |
+          /tmp/relate-after --version
+          bash .hunt/repro-bom.sh /tmp/relate-after
