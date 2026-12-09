@@ -24,20 +24,9 @@ jobs:
           test "$want" = "$got"
           chmod +x bin/relate
           ./bin/relate --version
-      - name: Run batteries
+      - name: Python package
         run: |
-          set +e
-          run_file() {
-            f=$1; store=$2
-            while IFS= read -r q; do
-              [ -z "$q" ] && continue
-              echo "### $q"
-              timeout 60 ./bin/relate -d "$store" "$q" 2>&1 | head -c 3000
-              echo "(exit ${PIPESTATUS[0]})"
-            done < "$f"
-          }
-          rm -f s1.rl s2.rl
-          echo "=========== setup"; run_file .hunt/setup.txt s2.rl
-          echo "=========== q1"; run_file .hunt/q1.txt s1.rl
-          echo "=========== q2"; run_file .hunt/q2.txt s2.rl
+          python3 -m venv py && py/bin/pip install --quiet relate-db==1.6.0 && py/bin/pip list 2>/dev/null | grep -i relate
+      - name: Run
+        run: bash .hunt/run.sh 2>&1
         shell: bash

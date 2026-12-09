@@ -1,0 +1,47 @@
+CREATE (a:Person:Admin {name:'A', age:30, bio:'likes graph databases and cats'}), (b:Person {name:'B', age:25, bio:'loves dogs'}), (c:Person {name:'C', bio:'cats and dogs'}), (d:City {name:'D', pop: 100, loc: point({longitude: 10.0, latitude: 50.0})}), (a)-[:KNOWS {since:2020}]->(b), (b)-[:KNOWS {since:2021}]->(c), (a)-[:KNOWS {since:2019}]->(c), (a)-[:LIVES_IN]->(d), (b)-[:LIVES_IN]->(d), (c)-[:KNOWS]->(c)
+CALL db.schema.visualization()
+CALL db.schema.nodeTypeProperties()
+CALL db.schema.relTypeProperties()
+CALL db.labels()
+CALL db.relationshipTypes()
+CREATE FULLTEXT INDEX bio_ft FOR (n:Person) ON EACH [n.bio]
+CALL db.index.fulltext.queryNodes('bio_ft', 'cats') YIELD node, score RETURN node.name, score
+CALL db.index.fulltext.queryNodes('bio_ft', 'cat*') YIELD node, score RETURN node.name
+CALL db.index.fulltext.queryNodes('bio_ft', 'cats AND dogs') YIELD node, score RETURN node.name
+CALL db.index.fulltext.queryNodes('bio_ft', 'cats -dogs') YIELD node, score RETURN node.name
+CALL db.index.fulltext.queryNodes('bio_ft', '"graph databases"') YIELD node, score RETURN node.name
+CALL db.index.fulltext.queryNodes('bio_ft', 'bio:cats') YIELD node, score RETURN node.name
+CALL db.index.fulltext.queryNodes('bio_ft', 'cts~') YIELD node, score RETURN node.name
+CALL db.index.fulltext.queryNodes('bio_ft', 'cats^2 dogs') YIELD node, score RETURN node.name, score ORDER BY score DESC
+CALL db.index.fulltext.queryNodes('bio_ft', '') YIELD node RETURN node.name
+CALL db.index.fulltext.queryNodes('bio_ft', 'cats AND') YIELD node RETURN node.name
+CALL db.index.fulltext.queryNodes('bio_ft', '(cats') YIELD node RETURN node.name
+CALL db.index.fulltext.queryNodes('bio_ft', 'the') YIELD node RETURN node.name
+CALL db.index.fulltext.queryNodes('bio_ft', 'CATS') YIELD node RETURN node.name
+CALL db.index.fulltext.queryNodes('bio_ft', '*cats') YIELD node RETURN node.name
+CALL db.index.fulltext.queryNodes('bio_ft', 'c?ts') YIELD node RETURN node.name
+CALL db.index.fulltext.queryNodes('nonexistent', 'cats') YIELD node RETURN node.name
+MATCH (c:Person {name:'C'}) SET c.bio = 'only fish'
+CALL db.index.fulltext.queryNodes('bio_ft', 'cats') YIELD node RETURN node.name
+CALL db.index.fulltext.queryNodes('bio_ft', 'fish') YIELD node RETURN node.name
+MATCH (c:Person {name:'C'}) REMOVE c:Person
+CALL db.index.fulltext.queryNodes('bio_ft', 'fish') YIELD node RETURN node.name
+MATCH (c {name:'C'}) SET c:Person
+CALL db.index.fulltext.queryNodes('bio_ft', 'fish') YIELD node RETURN node.name
+MATCH (c {name:'C'}) DETACH DELETE c
+CALL db.index.fulltext.queryNodes('bio_ft', 'fish') YIELD node RETURN node.name
+CREATE POINT INDEX city_loc FOR (c:City) ON (c.loc)
+MATCH (c:City) WHERE point.distance(c.loc, point({longitude: 10.0, latitude: 50.1})) < 20000 RETURN c.name
+MATCH (c:City) WHERE point.withinBBox(c.loc, point({longitude: 9, latitude: 49}), point({longitude: 11, latitude: 51})) RETURN c.name
+MATCH (c:City) WHERE point.distance(c.loc, point({longitude: 10.0, latitude: 50.1})) < 5000 RETURN c.name
+MATCH (c:City) WHERE point.distance(c.loc, point({x: 1, y: 1})) < 5000 RETURN c.name
+CREATE (:City {name:'E', loc: point({longitude: 180, latitude: 0})}), (:City {name:'F', loc: point({longitude: -180, latitude: 0})}), (:City {name:'G', loc: point({longitude: 179.99, latitude: 0})}), (:City {name:'H', loc: point({longitude: 0, latitude: 90})}), (:City {name:'I', loc: point({longitude: 90, latitude: 90})})
+MATCH (c:City) WHERE point.distance(c.loc, point({longitude: 180, latitude: 0})) < 5000 RETURN c.name ORDER BY c.name
+MATCH (c:City) WHERE point.distance(c.loc, point({longitude: -180, latitude: 0})) < 5000 RETURN c.name ORDER BY c.name
+MATCH (c:City) WHERE point.distance(c.loc, point({longitude: 0, latitude: 90})) < 5000 RETURN c.name ORDER BY c.name
+MATCH (c:City) RETURN c.name, point.distance(c.loc, point({longitude: 180, latitude: 0})) AS d ORDER BY c.name
+MATCH (c:City) WHERE point.withinBBox(c.loc, point({longitude: 170, latitude: -1}), point({longitude: -170, latitude: 1})) RETURN c.name ORDER BY c.name
+MATCH (c:City) WHERE point.distance(c.loc, point({longitude: 180, latitude: 0})) < 5000 RETURN c.name ORDER BY c.name
+DROP INDEX city_loc
+MATCH (c:City) WHERE point.distance(c.loc, point({longitude: 180, latitude: 0})) < 5000 RETURN c.name ORDER BY c.name
+MATCH (c:City) WHERE point.withinBBox(c.loc, point({longitude: 170, latitude: -1}), point({longitude: -170, latitude: 1})) RETURN c.name ORDER BY c.name
