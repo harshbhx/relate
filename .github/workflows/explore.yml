@@ -16,14 +16,14 @@ jobs:
       - name: Download the 1.6.0 CLI (checked against SHA256SUMS)
         run: |
           set -euo pipefail
-          base="https://github.com/relatedb/relate/releases/download/v1.6.0"
-          curl -sSfL -o relate "$base/relate-linux-amd64"
+          mkdir -p bin; base="https://github.com/relatedb/relate/releases/download/v1.6.0"
+          curl -sSfL -o bin/relate "$base/relate-linux-amd64"
           curl -sSfL -o SHA256SUMS "$base/SHA256SUMS"
           want=$(awk '$2 == "relate-linux-amd64" || $2 == "*relate-linux-amd64" {print $1}' SHA256SUMS)
-          got=$(sha256sum relate | cut -d' ' -f1)
+          got=$(sha256sum bin/relate | cut -d' ' -f1)
           test "$want" = "$got"
-          chmod +x relate
-          ./relate --version
+          chmod +x bin/relate
+          ./bin/relate --version
       - name: Run batteries
         run: |
           set +e
@@ -32,7 +32,7 @@ jobs:
             while IFS= read -r q; do
               [ -z "$q" ] && continue
               echo "### $q"
-              timeout 60 ./relate -d "$store" "$q" 2>&1 | head -c 3000
+              timeout 60 ./bin/relate -d "$store" "$q" 2>&1 | head -c 3000
               echo "(exit ${PIPESTATUS[0]})"
             done < "$f"
           }
