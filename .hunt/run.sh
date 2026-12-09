@@ -1,17 +1,24 @@
 set +e
-R150=./bin150/relate; R160=./bin/relate; RMAIN=./bin-main/relate
-echo "################ A. PROFILE rows of a seek under count()"
-for R in $R150 $R160 $RMAIN; do
-  echo "=================== $($R --version | head -1)"
-  rm -rf t.rl
-  $R -d t.rl "UNWIND range(1,100) AS i CREATE (:Town {pop: i})" >/dev/null
-  $R -d t.rl "CREATE INDEX town_pop FOR (t:Town) ON (t.pop)" >/dev/null
-  for q in "MATCH (t:Town) WHERE t.pop < 28 RETURN count(t) AS n" "MATCH (t:Town) WHERE t.pop < 28 RETURN t.pop"; do
-    echo "--- $q"
-    $R -d t.rl --mode table "PROFILE $q" 2>&1 | cut -c1-200 | head -14
+R160=./bin/relate; RMAIN=./bin-main/relate
+echo "################ B. negative integer beyond i64 as a parameter"
+echo "--- Python relate-db 1.6.0"
+py/bin/python - <<'PY'
+import relate
+db = relate.connect(":memory:")
+for v in (2**63 - 1, 2**63, -2**63, -2**63 - 1, -2**64):
+    try:
+        row = db.execute("RETURN $x AS x, valueType($x) AS t", {"x": v}).fetchone()
+        print(v, "->", tuple(row))
+    except Exception as e:
+        print(v, "->", type(e).__name__, str(e)[:100])
+PY
+for R in $R160 $RMAIN; do
+  echo "--- $($R --version | head -1) HTTP"
+  rm -rf h.rl; $R -d h.rl "CREATE (:A)" >/dev/null
+  $R serve -d h.rl --http 7474 >serve.log 2>&1 &
+  pid=$!; sleep 3
+  for body in '{"statement":"RETURN $x AS x, valueType($x) AS t","parameters":{"x":9223372036854775808}}' '{"statement":"RETURN $x AS x, valueType($x) AS t","parameters":{"x":-9223372036854775809}}'; do
+    echo "$body"; curl -s -H 'Content-Type: application/json' -H 'Accept: application/json' -d "$body" http://127.0.0.1:7474/db/neo4j/query/v2 | head -c 400; echo
   done
+  kill $pid; wait $pid 2>/dev/null
 done
-echo "################ B. HTTP and Python params"
-$R160 --version | head -1
-rm -rf h.rl; $R160 -d h.rl "CREATE (:A)" >/dev/null
-$R160 serve --help 2>&1 | head -40
