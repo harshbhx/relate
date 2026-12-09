@@ -82,6 +82,16 @@ pub(super) fn unavailable() -> Error {
     Error::execution("LOAD CSV file unavailable")
 }
 
+/// The decoded source text without a leading UTF-8 byte order mark. Spreadsheet
+/// exports ("CSV UTF-8") start with one; left in, it becomes part of the first
+/// header cell (`row.id` is then null) or of the first value.
+fn without_bom(mut text: String) -> String {
+    if text.starts_with('\u{feff}') {
+        text.drain(..'\u{feff}'.len_utf8());
+    }
+    text
+}
+
 /// The one spelling of the `CsvPolicy::new` denial: an out-of-range byte
 /// limit or a root that is not an existing directory.
 fn invalid_config() -> Error {
@@ -310,7 +320,9 @@ impl CsvPolicy {
             .fetch(target.url, self.max_bytes)
             .map_err(|failure| failure.into_error(self.max_bytes))?;
         self.within_limit(bytes.len())?;
-        String::from_utf8(bytes).map_err(|_| not_utf8())
+        String::from_utf8(bytes)
+            .map(without_bom)
+            .map_err(|_| not_utf8())
     }
 
     pub(super) fn read(&self, target: &VerifiedTarget) -> Result<String> {
@@ -331,7 +343,9 @@ impl CsvPolicy {
             .read_to_end(&mut bytes)
             .map_err(|_| unavailable())?;
         self.within_limit(bytes.len())?;
-        String::from_utf8(bytes).map_err(|_| unavailable())
+        String::from_utf8(bytes)
+            .map(without_bom)
+            .map_err(|_| unavailable())
     }
 }
 

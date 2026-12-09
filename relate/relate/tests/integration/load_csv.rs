@@ -656,3 +656,39 @@ fn arithmetic_over_a_load_csv_field_is_a_compile_time_type_mismatch() {
         assert_eq!(rows, vec![vec![expected]], "{query}");
     }
 }
+
+/// A UTF-8 byte order mark at the start of a file (what spreadsheet "CSV
+/// UTF-8" exports write) is not part of the first cell: `relate import`
+/// already skips it, and `LOAD CSV` must name the first header `id`, not
+/// `\u{feff}id`.
+#[test]
+fn a_leading_utf8_byte_order_mark_is_not_part_of_the_first_cell() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("bom.csv"),
+        "\u{feff}id,name\r\n1,Ada\r\n2,Lin\r\n",
+    )
+    .unwrap();
+    let db = Database::open_with(":memory:", options(dir.path(), None)).unwrap();
+    let s = |v: &str| Value::String(v.into());
+
+    let mut conn = db.connect().unwrap();
+    let rows = conn
+        .query("LOAD CSV WITH HEADERS FROM 'bom.csv' AS r RETURN r.id, r.name, keys(r)")
+        .unwrap()
+        .rows;
+    let keys = Value::List(vec![s("id"), s("name")].into());
+    assert_eq!(
+        rows,
+        vec![
+            vec![s("1"), s("Ada"), keys.clone()],
+            vec![s("2"), s("Lin"), keys],
+        ]
+    );
+
+    let headerless = csv(&db, "bom.csv").unwrap();
+    assert_eq!(
+        headerless[0],
+        vec![Value::List(vec![s("id"), s("name")].into())]
+    );
+}
