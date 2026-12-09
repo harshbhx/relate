@@ -10,7 +10,9 @@ use crate::common;
 
 use common::fixtures::connection;
 use common::plan::{find_executed_node, find_executed_nodes_where, metrics, plan};
+use common::rows::has_notification;
 use relate::{ClauseMetrics, PlanNode, QueryResult, Value};
+use relate_model::wire::NotificationKind;
 
 /// Assert every executed operator in the PROFILE plan tree carries metrics
 /// (skipping display-only fused breakdown steps and batched subquery bodies,
@@ -242,6 +244,50 @@ fn profile_fused_wcoj_records_every_operator_metrics() {
             expand_db_hits.iter().copied().filter(|&h| h > 0).count(),
             1,
             "exactly one Expand records the fused WCOJ db_hits: {query}: {expand_db_hits:?}"
+        );
+    }
+}
+
+/// #1580: a range-indexed `count` the 0-hop range-count fold answers from
+/// the postings reports the seek's own matched rows — not the one folded
+/// row the aggregation returns — so `Rows` can be read against `Estimated
+/// Rows` and no `EstimationMiss` is raised for a right estimate.
+#[test]
+fn profile_folded_range_count_records_the_seeks_matched_rows() {
+    let mut conn = connection();
+    conn.query("UNWIND range(1, 100) AS i CREATE (:Town {pop: i})")
+        .unwrap();
+    conn.query("CREATE INDEX town_pop FOR (t:Town) ON (t.pop)")
+        .unwrap();
+
+    for (predicate, matched) in [("t.pop < 28", 27u64), ("t.pop > 90", 10)] {
+        let query = format!("MATCH (t:Town) WHERE {predicate} RETURN count(t) AS n");
+        let profiled = conn.query(&format!("PROFILE {query}")).unwrap();
+        assert_eq!(
+            profiled.rows,
+            vec![vec![Value::Int(matched as i64)]],
+            "{query}"
+        );
+        let tree = plan(&profiled);
+
+        let agg = find_executed_node(tree, "EagerAggregation").expect("EagerAggregation operator");
+        assert_eq!(
+            metrics(agg).expect("aggregation metrics").rows,
+            1,
+            "{query}"
+        );
+
+        let seek = find_executed_node(tree, "NodeIndexSeekByRange")
+            .expect("NodeIndexSeekByRange operator");
+        let seek_m = metrics(seek).expect("seek metrics");
+        assert_eq!(
+            seek_m.rows, matched,
+            "the seek reports the rows it matched, not the folded row: {query}: {seek_m:?}"
+        );
+        assert!(
+            !has_notification(&profiled, NotificationKind::EstimationMiss),
+            "a right estimate raises no EstimationMiss: {query}: {:?}",
+            profiled.notifications()
         );
     }
 }

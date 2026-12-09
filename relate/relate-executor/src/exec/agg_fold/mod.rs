@@ -256,6 +256,7 @@ pub(crate) fn finish_folded_rows(
                 rows,
                 result: FoldedResult::IntermediateWith,
                 consumed_after: 1,
+                matched_rows: None,
             })
         }
     }
@@ -319,6 +320,10 @@ pub(crate) struct FoldedReturn {
     pub result: FoldedResult,
     /// Clauses after the current MATCH that the fold consumed, including RETURN/WITH.
     pub consumed_after: usize,
+    /// How many rows the head MATCH matched, when the fold knows it without
+    /// materializing them (a count fold's tally); the MATCH clause's PROFILE
+    /// `Rows` is that number. `None`: the folded row count stands in.
+    pub matched_rows: Option<u64>,
 }
 
 fn folded_return(graph: &ExecGraph<'_>, rows: Vec<Row>, items: &[Projection]) -> FoldedReturn {
@@ -326,6 +331,7 @@ fn folded_return(graph: &ExecGraph<'_>, rows: Vec<Row>, items: &[Projection]) ->
         result: FoldedResult::Returned(result_from_projected(graph, rows.clone(), items)),
         rows,
         consumed_after: 1,
+        matched_rows: None,
     }
 }
 

@@ -170,6 +170,7 @@ pub(crate) fn count_fold_tail_consuming(
         )),
         rows: vec![out],
         consumed_after,
+        matched_rows: None,
     })
 }
 
