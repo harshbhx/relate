@@ -1,0 +1,69 @@
+name: ci-1581
+on:
+  workflow_dispatch:
+  push:
+    branches: [ci/1581-negative-param-overflow]
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_TERM_COLOR: never
+  RELATE_TELEMETRY: "off"
+  DO_NOT_TRACK: "1"
+jobs:
+  fmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal --component rustfmt
+      - run: cargo fmt --all --check
+  clippy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal --component clippy
+      - uses: Swatinem/rust-cache@v2
+        with: { shared-key: clippy-1581 }
+      - name: clippy exactly as .sonic/ci.yml lint stage
+        run: |
+          set -ex
+          cargo clippy --workspace --all-targets --exclude relate-python -- -D warnings
+          cargo clippy -p relate-cli --all-targets --no-default-features --features agent -- -D warnings
+          cargo clippy -p relate-cli --all-targets --no-default-features --features minimal -- -D warnings
+          cargo clippy -p relate-cli --all-targets --no-default-features --features serve -- -D warnings
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
+      - uses: Swatinem/rust-cache@v2
+        with: { shared-key: test-1581 }
+      - run: cargo test -p relate-cli
+      - run: cargo test -p relate-cli --no-default-features --features minimal
+  repro:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - run: rustup toolchain install "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
+      - uses: Swatinem/rust-cache@v2
+        with: { shared-key: repro-1581 }
+      - name: Build the fix branch CLI
+        run: cargo build -p relate-cli && cp target/debug/relate /tmp/relate-after
+      - name: Build the CLI with only params.rs from upstream main (776df727)
+        run: |
+          git checkout 776df7271359155d2e41ebd4c70873c5bfee0e9c -- surfaces/relate-cli/src/params.rs
+          cargo build -p relate-cli && cp target/debug/relate /tmp/relate-before
+          git checkout HEAD -- surfaces/relate-cli/src/params.rs
+      - name: BEFORE (main 776df727)
+        run: |
+          /tmp/relate-before --version
+          bash .hunt/repro-1581.sh /tmp/relate-before
+      - name: AFTER (fix branch)
+        run: |
+          /tmp/relate-after --version
+          bash .hunt/repro-1581.sh /tmp/relate-after
