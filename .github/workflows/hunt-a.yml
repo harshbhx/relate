@@ -1,0 +1,63 @@
+name: hunt-a
+on:
+  workflow_dispatch:
+  push:
+    branches: [repro/hunt-a]
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: never
+  RELATE_TELEMETRY: "off"
+  DO_NOT_TRACK: "1"
+  MAIN_SHA: 52a6e77d
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        id: bin
+        with:
+          path: bin-main
+          key: relate-main-52a6e77d
+      - run: rustup toolchain install "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
+        if: steps.bin.outputs.cache-hit != 'true'
+      - uses: Swatinem/rust-cache@v2
+        if: steps.bin.outputs.cache-hit != 'true'
+      - name: Build relate-cli from main 52a6e77d
+        if: steps.bin.outputs.cache-hit != 'true'
+        run: |
+          cargo build --release -p relate-cli
+          mkdir -p bin-main && cp target/release/relate bin-main/relate
+      - run: bin-main/relate --version
+  probe:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache/restore@v4
+        with:
+          path: bin-main
+          key: relate-main-52a6e77d
+          fail-on-cache-miss: true
+      - name: Download the 1.6.0 CLI (checked against SHA256SUMS)
+        run: |
+          set -euo pipefail
+          mkdir -p bin; base="https://github.com/relatedb/relate/releases/download/v1.6.0"
+          curl -sSfL -o bin/relate "$base/relate-linux-amd64"
+          curl -sSfL -o SHA256SUMS "$base/SHA256SUMS"
+          want=$(awk '$2 == "relate-linux-amd64" || $2 == "*relate-linux-amd64" {print $1}' SHA256SUMS)
+          test "$want" = "$(sha256sum bin/relate | cut -d' ' -f1)"
+          chmod +x bin/relate bin-main/relate
+      - name: Run both
+        run: |
+          bash .hunt/run.sh bin/relate .hunt/h1 > out-160.txt
+          bash .hunt/run.sh bin-main/relate .hunt/h1 > out-main.txt
+          wc -l out-160.txt out-main.txt
+          diff out-160.txt out-main.txt > diff.txt || true
+          wc -l diff.txt; head -c 60000 diff.txt
+      - uses: actions/upload-artifact@v4
+        with: { name: out, path: "out-*.txt\ndiff.txt" }
