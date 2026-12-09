@@ -106,6 +106,18 @@ fn test_param_invalid_json_and_unrepresentable_values_are_usage_errors() {
             "parameter p: $.nested[0]: integer exceeds i64 range",
         ),
         ("p=18446744073709551615", "integer exceeds i64 range"),
+        (
+            "p=-9223372036854775809",
+            "parameter p: $: integer exceeds i64 range",
+        ),
+        (
+            "p=[-9223372036854775809]",
+            "parameter p: $[0]: integer exceeds i64 range",
+        ),
+        (
+            r#"p={"nested":{"n":-9223372036854775809}}"#,
+            "parameter p: $.nested.n: integer exceeds i64 range",
+        ),
     ] {
         let (status, stdout, stderr) =
             run_cli(Opts::new(&["--param", param, "--json", "RETURN 1 AS v"]));

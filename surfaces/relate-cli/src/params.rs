@@ -127,7 +127,10 @@ pub(crate) fn parse_param_pair(s: &str) -> Result<(String, CypherValue), String>
 fn parse_param_value(s: &str) -> Result<CypherValue, String> {
     let trimmed = s.trim();
     match serde_json::from_str::<serde_json::Value>(trimmed) {
-        Ok(value) => try_json_to_param_value(&value).map_err(|e| e.to_string()),
+        Ok(value) => {
+            reject_out_of_range_integers(trimmed)?;
+            try_json_to_param_value(&value).map_err(|e| e.to_string())
+        }
         Err(e)
             if trimmed.starts_with(['{', '[', '"'])
                 || trimmed.starts_with(|c: char| c.is_ascii_digit() || c == '-') =>
@@ -135,6 +138,125 @@ fn parse_param_value(s: &str) -> Result<CypherValue, String> {
             Err(format!("invalid parameter JSON: {e}"))
         }
         Err(_) => Ok(CypherValue::Str(trimmed.to_string())),
+    }
+}
+
+/// Refuse an integer literal outside the i64 range but within 64 bits of
+/// magnitude (`-18446744073709551615..=-9223372036854775809` and
+/// `9223372036854775808..=18446744073709551615`), at its JSON path, with the
+/// decoder's own `integer exceeds i64 range` text.
+///
+/// `serde_json` (built without `arbitrary_precision`) keeps an integer
+/// below `i64::MIN` as an `f64`, so by the time `try_json_to_param_value`
+/// sees the number it cannot tell it from a float literal such as `-9.3e18`
+/// and would bind a rounded FLOAT. The literal's text can tell: no `.`, `e`
+/// or `E` makes it an integer. The positive half is the range the decoder
+/// already refuses (`is_u64`), so the two sides now match; an integer of
+/// more than 64 bits of magnitude is left alone on both sides and stays a
+/// FLOAT (`test_param_overflow_not_int_zero`). `text` is already valid
+/// JSON, so this walk only tracks the path and the number tokens; every
+/// in-range integer and every float is left to the decoder unchanged.
+fn reject_out_of_range_integers(text: &str) -> Result<(), String> {
+    let mut walk = LiteralWalk {
+        bytes: text.as_bytes(),
+        text,
+        at: 0,
+    };
+    walk.value(&mut String::from("$"))
+}
+
+struct LiteralWalk<'a> {
+    bytes: &'a [u8],
+    text: &'a str,
+    at: usize,
+}
+
+impl LiteralWalk<'_> {
+    fn skip_whitespace(&mut self) {
+        while self.bytes.get(self.at).is_some_and(u8::is_ascii_whitespace) {
+            self.at += 1;
+        }
+    }
+
+    /// Step over a JSON string and return its decoded text (the key text
+    /// the decoder puts in its paths).
+    fn string(&mut self) -> Result<String, String> {
+        let start = self.at;
+        self.at += 1;
+        while self.bytes[self.at] != b'"' {
+            self.at += if self.bytes[self.at] == b'\\' { 2 } else { 1 };
+        }
+        self.at += 1;
+        serde_json::from_str(&self.text[start..self.at]).map_err(|e| e.to_string())
+    }
+
+    fn value(&mut self, path: &mut String) -> Result<(), String> {
+        self.skip_whitespace();
+        match self.bytes[self.at] {
+            b'{' => {
+                self.at += 1;
+                loop {
+                    self.skip_whitespace();
+                    match self.bytes[self.at] {
+                        b'}' => break,
+                        b',' => self.at += 1,
+                        _ => {
+                            let key = self.string()?;
+                            self.skip_whitespace();
+                            self.at += 1; // the ':'
+                            let len = path.len();
+                            path.push('.');
+                            path.push_str(&key);
+                            self.value(path)?;
+                            path.truncate(len);
+                        }
+                    }
+                }
+                self.at += 1;
+            }
+            b'[' => {
+                self.at += 1;
+                let mut index = 0;
+                loop {
+                    self.skip_whitespace();
+                    match self.bytes[self.at] {
+                        b']' => break,
+                        b',' => self.at += 1,
+                        _ => {
+                            let len = path.len();
+                            path.push_str(&format!("[{index}]"));
+                            self.value(path)?;
+                            path.truncate(len);
+                            index += 1;
+                        }
+                    }
+                }
+                self.at += 1;
+            }
+            b'"' => {
+                self.string()?;
+            }
+            _ => {
+                let start = self.at;
+                while self
+                    .bytes
+                    .get(self.at)
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+                {
+                    self.at += 1;
+                }
+                let token = &self.text[start..self.at];
+                let integer = token.starts_with(|c: char| c == '-' || c.is_ascii_digit())
+                    && !token.contains(['.', 'e', 'E']);
+                if integer
+                    && token.parse::<i64>().is_err()
+                    && token.trim_start_matches('-').parse::<u64>().is_ok()
+                {
+                    return Err(format!("{path}: integer exceeds i64 range"));
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -159,6 +281,60 @@ mod param_decoder_tests {
         assert!(parse_param_pair("p=18446744073709551615")
             .unwrap_err()
             .contains("parameter p: $: integer exceeds i64 range"));
+        // The negative side is refused like the positive one (serde_json
+        // hands a value below `i64::MIN` over as an f64), at the same
+        // paths; the i64 bounds, real floats and strings are unchanged.
+        for (param, path) in [
+            ("p=-9223372036854775809", "$"),
+            ("p=-18446744073709551615", "$"),
+            ("p=[1,-9223372036854775809]", "$[1]"),
+            (r#"p={"a":{"b":[0,-9223372036854775809]}}"#, "$.a.b[1]"),
+            (r#"p={"k\"q":-9223372036854775809}"#, "$.k\"q"),
+            (r#"p={"x":"s","y":-9223372036854775809}"#, "$.y"),
+        ] {
+            assert!(
+                parse_param_pair(param)
+                    .unwrap_err()
+                    .contains(&format!("parameter p: {path}: integer exceeds i64 range")),
+                "{param}"
+            );
+        }
+        assert_eq!(
+            parse_param_pair("p=-9223372036854775808").unwrap().1,
+            CypherValue::Int(i64::MIN)
+        );
+        assert_eq!(
+            parse_param_pair("p=[9223372036854775807, -9223372036854775808]")
+                .unwrap()
+                .1,
+            CypherValue::List(vec![CypherValue::Int(i64::MAX), CypherValue::Int(i64::MIN)])
+        );
+        // More than 64 bits of magnitude is a FLOAT on both sides today
+        // (`test_param_overflow_not_int_zero`); that is kept.
+        for float in [
+            "-18446744073709551616",
+            "18446744073709551616",
+            "-9223372036854775809.0",
+            "-9.3e18",
+            "-92233720368547758090e-1",
+        ] {
+            assert!(
+                matches!(
+                    parse_param_pair(&format!("p={float}")).unwrap().1,
+                    CypherValue::Float(f) if f.abs() > 9.2e18
+                ),
+                "{float}"
+            );
+        }
+        assert_eq!(
+            parse_param_pair(r#"p={"s":"-9223372036854775809"}"#)
+                .unwrap()
+                .1,
+            CypherValue::Map(IndexMap::from([(
+                "s".to_string(),
+                CypherValue::Str("-9223372036854775809".into())
+            )]))
+        );
         assert!(parse_param_pair("p=1e400")
             .unwrap_err()
             .contains("parameter p: invalid parameter JSON"));
