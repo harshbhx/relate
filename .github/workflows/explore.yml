@@ -1,0 +1,43 @@
+name: explore
+on:
+  workflow_dispatch:
+  push:
+    branches: [repro/explore]
+permissions:
+  contents: read
+jobs:
+  explore:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RELATE_TELEMETRY: "off"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download the 1.6.0 CLI (checked against SHA256SUMS)
+        run: |
+          set -euo pipefail
+          base="https://github.com/relatedb/relate/releases/download/v1.6.0"
+          curl -sSfL -o relate "$base/relate-linux-amd64"
+          curl -sSfL -o SHA256SUMS "$base/SHA256SUMS"
+          want=$(awk '$2 == "relate-linux-amd64" || $2 == "*relate-linux-amd64" {print $1}' SHA256SUMS)
+          got=$(sha256sum relate | cut -d' ' -f1)
+          test "$want" = "$got"
+          chmod +x relate
+          ./relate --version
+      - name: Run batteries
+        run: |
+          set +e
+          run_file() {
+            f=$1; store=$2
+            while IFS= read -r q; do
+              [ -z "$q" ] && continue
+              echo "### $q"
+              timeout 60 ./relate -d "$store" "$q" 2>&1 | head -c 3000
+              echo "(exit ${PIPESTATUS[0]})"
+            done < "$f"
+          }
+          rm -f s1.rl s2.rl
+          echo "=========== setup"; run_file .hunt/setup.txt s2.rl
+          echo "=========== q1"; run_file .hunt/q1.txt s1.rl
+          echo "=========== q2"; run_file .hunt/q2.txt s2.rl
+        shell: bash

@@ -1,0 +1,92 @@
+CALL db.schema.visualization()
+CALL db.schema.nodeTypeProperties()
+CALL db.schema.relTypeProperties()
+CALL db.labels()
+CALL db.relationshipTypes()
+CALL db.propertyKeys()
+RETURN 5 % -3 AS a, -5 % 3 AS b, 7/2 AS c, -7/2 AS d, 7.0/2 AS e, 2^3 AS f
+RETURN toInteger('0x1F') AS a, toInteger('12abc') AS b, toInteger(' 12 ') AS c, toInteger('1e3') AS d, toInteger(2.9) AS e, toInteger(-2.9) AS f
+RETURN [1,2,3][-1] AS a, [1,2,3][1..] AS b, [1,2,3][..-1] AS c, [1,2,3][5] AS d, [1,2,3][-5..2] AS e
+RETURN null = null AS a, null <> null AS b, 1 = null AS c, [1,null] = [1,null] AS d, [1,2] = [1,null] AS e, null IN [null] AS f, 1 IN [1,null] AS g, 2 IN [1,null] AS h
+RETURN round(2.5) AS a, round(-2.5) AS b, round(2.45, 1) AS c, round(2.5, 0, 'HALF_EVEN') AS d, round(-0.4) AS e, ceil(-0.5) AS f, floor(-0.0) AS g, sign(-0.0) AS h
+RETURN toString(1.0) AS a, toString(1e20) AS b, toString(1.0E-7) AS c, toString(-0.0) AS d, toString(0.1+0.2) AS e, toString(100000000000000000000.0) AS f
+RETURN 1/0 AS a
+RETURN 1.0/0 AS a, -1.0/0 AS b, 0.0/0 AS c, isNaN(0.0/0) AS d
+RETURN 9223372036854775807 + 1 AS a
+RETURN abs(-9223372036854775808) AS a
+RETURN -9223372036854775808 AS a, toInteger(9.3e18) AS b
+RETURN left('abc', -1) AS a
+RETURN substring('abc', -1) AS a
+RETURN substring('abc', 1, -1) AS a
+RETURN substring('abc', 5) AS a, substring('abc', 3) AS b
+RETURN split('a,b', '') AS a, split('', ',') AS b, split('a,,b', ',') AS c, split('abc', ['b','c']) AS d
+RETURN range(1,10,0) AS a
+RETURN range(5,1) AS a, range(5,1,-2) AS b, range(1,1) AS c
+RETURN date('2024-02-30') AS a
+RETURN date('2024-02-29') + duration('P1Y') AS a, date('2024-01-31') + duration('P1M') AS b, date('2024-03-31') - duration('P1M') AS c
+RETURN datetime('2024-03-10T02:30:00[America/New_York]') AS a, datetime('2024-11-03T01:30:00[America/New_York]') AS b
+RETURN duration.between(date('2024-01-31'), date('2024-03-01')) AS a, duration.inDays(date('2024-01-31'), date('2024-03-01')) AS b, duration.inMonths(date('2024-01-31'), date('2024-03-01')) AS c
+RETURN date.truncate('week', date('2024-01-01')) AS a, date.truncate('quarter', date('2024-05-17')) AS b, date({year: 2024, week: 1, dayOfWeek: 1}) AS c, date({year: 2021, week: 53, dayOfWeek: 1}) AS d
+RETURN date('2024-W01-1') AS a, date('2024W01') AS b, date('20240105') AS c, date('2024-123') AS d, date('2024-001') AS e
+RETURN time('12:00:00+05:30') AS a, localtime('24:00') AS b, time('12:00') AS c
+RETURN 'abc' =~ 'a.*' AS a, 'abc' =~ 'b' AS b, 'ABC' =~ '(?i)abc' AS c, 'a\nb' =~ 'a.b' AS d
+RETURN ['a'] + 'b' AS a, 'a' + ['b'] AS b, [1] + [2] AS c, 1 + 'a' AS d, 'a' + 1 AS e, null + 1 AS f
+RETURN reduce(s = 0, x IN [1,2,3] | s + x) AS a, reduce(s = 0, x IN [] | s + x) AS b, reduce(s = 0, x IN null | s + x) AS c
+RETURN percentileDisc(x, 0.5) AS a, percentileCont(x, 0.5) AS b, stDev(x) AS c, stDevP(x) AS d FROM (UNWIND [1,2,3,4] AS x)
+UNWIND [1,2,3,4] AS x RETURN percentileDisc(x, 0.5) AS a, percentileCont(x, 0.5) AS b, stDev(x) AS c, stDevP(x) AS d, avg(x) AS e, sum(x) AS f, collect(x) AS g
+UNWIND [1,2,3,4] AS x RETURN percentileDisc(x, 1.5) AS a
+UNWIND [] AS x RETURN count(*) AS a, sum(x) AS b, avg(x) AS c, max(x) AS d, collect(x) AS e, min(x) AS f
+UNWIND [1,null,2] AS x RETURN x ORDER BY x
+UNWIND [1,null,2] AS x RETURN x ORDER BY x DESC
+UNWIND [3,'a',true,null,1.5,[1],{a:1},date('2020-01-01')] AS x RETURN x ORDER BY x
+RETURN toBoolean('TRUE') AS a, toBoolean('yes') AS b, toBoolean(null) AS c, toBoolean(1) AS d
+RETURN valueType(1) AS a, valueType(1.0) AS b, valueType('a') AS c, valueType([1]) AS d, valueType(null) AS e, valueType({a:1}) AS f
+RETURN toUpper('straße') AS a, toLower('İ') AS b, size('😀') AS c, char_length('😀') AS d, reverse('a😀b') AS e, trim('  a ') AS f, ltrim('xxa', 'x') AS g
+RETURN btrim('xxaxx', 'x') AS a, normalize('é') AS b, left('😀abc', 2) AS c, right('abc😀', 2) AS d
+RETURN 1 < 2 < 3 AS a, 1 < 3 < 2 AS b, 3 > 2 > 1 AS c
+RETURN coalesce(null, 1) AS a, nullIf(1, 1) AS b, nullIf(1, 2) AS c
+RETURN CASE WHEN null THEN 1 ELSE 2 END AS a, CASE 1 WHEN 1.0 THEN 'eq' ELSE 'ne' END AS b, CASE null WHEN null THEN 'n' ELSE 'e' END AS c
+RETURN 1 = 1.0 AS a, '1' = 1 AS b, [1] = [1.0] AS c, {a:1} = {a:1.0} AS d, 9007199254740993 = 9007199254740992.0 AS e, 9007199254740993 > 9007199254740992.0 AS f
+RETURN 0.1 + 0.2 AS a, 1e308 * 10 AS b, 5 / 2.0 AS c, 2 ^ 63 AS d, 2 ^ -1 AS e, 0 ^ 0 AS f, (-8) ^ (1.0/3) AS g
+RETURN 10 % 3.5 AS a, -10 % 3.5 AS b, 5 % 0 AS c
+RETURN 5.0 % 0 AS a
+RETURN 1 << 3 AS a, 5 & 3 AS b, 5 | 3 AS c, 5 ^ 3 AS d, ~5 AS e
+RETURN bitAnd(5,3) AS a
+RETURN size([]) AS a, size(null) AS b, size('abc') AS c, size({a:1}) AS d
+RETURN head([]) AS a, last([]) AS b, tail([]) AS c, tail([1]) AS d, head(null) AS e
+RETURN keys({a:1, b:null}) AS a, properties({a:1}) AS b
+RETURN toStringList([1,'a',null]) AS a, toIntegerList(['1','x',null, 2.5]) AS b, toFloatList(['1.5','x']) AS c, toBooleanList(['true','x', 1]) AS d
+RETURN toFloat('1e3') AS a, toFloat('.5') AS b, toFloat('5.') AS c, toFloat('NaN') AS d, toFloat('Infinity') AS e, toFloat('  1 ') AS f, toFloat('1_0') AS g
+RETURN toInteger('9223372036854775808') AS a
+RETURN toInteger(true) AS a
+RETURN point({x:1, y:2}) AS a, point({longitude: 1, latitude: 2}) AS b, point({longitude: 190, latitude: 2}) AS c
+RETURN point.distance(point({longitude: 0, latitude: 0}), point({longitude: 180, latitude: 0})) AS a, point.distance(point({x:0,y:0}), point({x:3,y:4})) AS b, point.distance(point({x:0,y:0}), point({longitude:3,latitude:4})) AS c
+RETURN point.withinBBox(point({x:1,y:1}), point({x:0,y:0}), point({x:2,y:2})) AS a, point.withinBBox(point({longitude:179,latitude:1}), point({longitude:170,latitude:0}), point({longitude:-170,latitude:2})) AS b
+RETURN randomUUID() AS a, size(randomUUID()) AS b
+RETURN elementId(null) AS a
+RETURN lower(null) AS a, replace('aaa','a','bb') AS b, replace('abc','','-') AS c, replace(null,'a','b') AS d
+RETURN [x IN range(1,5) WHERE x % 2 = 0 | x*x] AS a, [x IN null | x] AS b, all(x IN [] WHERE x > 1) AS c, any(x IN [] WHERE x > 1) AS d, none(x IN [null] WHERE x > 1) AS e, single(x IN [1,1] WHERE x = 1) AS f, all(x IN [1,null] WHERE x > 0) AS g, any(x IN [null, 1] WHERE x > 0) AS h
+RETURN {a:1}.a AS a, {a:1}['b'] AS b, {a:1}[null] AS c
+RETURN [1,2,3][null] AS a, [1,2,3][1.5] AS b
+RETURN [1,2,3][1.0] AS a
+RETURN 'abc'[1] AS a
+RETURN 'abc' STARTS WITH null AS a, 'abc' CONTAINS '' AS b, '' ENDS WITH '' AS c, null CONTAINS 'a' AS d
+RETURN 1 IS NULL AS a, null IS NOT NULL AS b, 1 IS :: INTEGER AS c, 1.0 IS :: INTEGER AS d, null IS :: INTEGER AS e, null IS :: INTEGER? AS f, [1,2] IS :: LIST<INTEGER> AS g, [1,'a'] IS :: LIST<INTEGER> AS h
+RETURN 1 IS NORMALIZED AS a, 'a' IS NFC NORMALIZED AS b
+RETURN cardinality([1,2]) AS a
+RETURN char_length(null) AS a, byte_length('é') AS b, octet_length('é') AS c
+RETURN ceil(1.2) AS a, ceiling(1.2) AS b, ceil(5) AS c, floor(5) AS d, sqrt(-1) AS e, log(0) AS f, log(-1) AS g, exp(1000) AS h, log10(1000) AS i, ln(1) AS j, e() AS k, pi() AS l
+RETURN atan2(1,1) AS a, degrees(pi()) AS b, radians(180) AS c, cot(0) AS d, haversin(1) AS e, sinh(1) AS f
+RETURN isInfinite(1.0/0) AS a, isFinite(1) AS b, isNaN(null) AS c
+RETURN rand() >= 0 AS a
+RETURN timestamp() > 0 AS a
+RETURN datetime().timezone AS a
+RETURN datetime({epochSeconds: 0, nanosecond: 5}) AS a, datetime({epochMillis: -1}) AS b, datetime('1969-12-31T23:59:59.999Z').epochMillis AS c, datetime('1969-12-31T23:59:59.999Z').epochSeconds AS d
+RETURN duration('P1Y2M3DT4H5M6.5S') AS a, duration('PT-1H') AS b, duration({days: 1.5}) AS c, duration({months: 1.5}) AS d, duration('P0.5M') AS e
+RETURN duration({hours: 25}).hours AS a, duration({hours: 25}).days AS b, duration('PT25H').seconds AS c, duration({seconds: -1, nanoseconds: 500000000}) AS d
+RETURN date('2024-01-31') + duration({days: 1, hours: 25}) AS a
+RETURN localdatetime('2024-01-01T00:00') - localdatetime('2023-12-31T23:59:59.5') AS a
+RETURN datetime('2024-01-01T00:00:00+01:00') = datetime('2024-01-01T00:00:00[Europe/Paris]') AS a, datetime('2024-01-01T00:00:00Z') < datetime('2024-01-01T00:00:00+01:00') AS b
+RETURN date('2024-01-01') < datetime('2024-01-01T00:00:00Z') AS a
+RETURN date('2024-01-01') = localdatetime('2024-01-01T00:00') AS a
+RETURN time('10:00:00+01:00') = time('09:00:00Z') AS a, time('10:00:00+01:00') < time('09:30:00Z') AS b
