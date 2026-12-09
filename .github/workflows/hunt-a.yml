@@ -54,8 +54,8 @@ jobs:
           chmod +x bin/relate bin-main/relate
       - name: Run both
         run: |
-          bash .hunt/run.sh bin/relate .hunt/h1 > out-160.txt
-          bash .hunt/run.sh bin-main/relate .hunt/h1 > out-main.txt
+          bash .hunt/run.sh bin/relate .hunt/h2 > out-160.txt
+          bash .hunt/run.sh bin-main/relate .hunt/h2 > out-main.txt
           wc -l out-160.txt out-main.txt
           diff out-160.txt out-main.txt > diff.txt || true
           wc -l diff.txt; head -c 60000 diff.txt
