@@ -1,0 +1,97 @@
+name: ci-1580
+on:
+  workflow_dispatch:
+  push:
+    branches: [ci/1580-profile-fold-rows]
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_TERM_COLOR: never
+  RELATE_TELEMETRY: "off"
+  DO_NOT_TRACK: "1"
+  BASE: 776df7271359155d2e41ebd4c70873c5bfee0e9c
+  FIXED_FILES: >-
+    relate/relate-executor/src/exec/agg_fold/mod.rs
+    relate/relate-executor/src/exec/exists_probe.rs
+    relate/relate-executor/src/exec/frontier/ms_bfs/distinct_fold.rs
+    relate/relate-executor/src/exec/kernels/mod.rs
+    relate/relate-executor/src/exec/morsel_zero_hop_kit.rs
+    relate/relate-executor/src/exec/match_arm.rs
+jobs:
+  fmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal --component rustfmt
+      - run: cargo fmt --all --check
+  clippy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal --component clippy
+      - uses: Swatinem/rust-cache@v2
+        with: { shared-key: clippy-1580 }
+      - name: clippy exactly as .sonic/ci.yml lint stage
+        run: |
+          set -ex
+          cargo clippy --workspace --all-targets --exclude relate-python -- -D warnings
+          cargo clippy -p relate-cli --all-targets --no-default-features --features agent -- -D warnings
+          cargo clippy -p relate-cli --all-targets --no-default-features --features minimal -- -D warnings
+          cargo clippy -p relate-cli --all-targets --no-default-features --features serve -- -D warnings
+          cargo clippy -p relate --all-targets --no-default-features -- -D warnings
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
+      - uses: Swatinem/rust-cache@v2
+        with: { shared-key: test-1580 }
+      - run: cargo test -p relate --test integration -- profile notifications
+      - run: cargo test -p relate-executor
+      - run: cargo test -p relate --test integration
+  test-before:
+    # The new test against upstream main's fold code: it must FAIL there.
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - run: rustup toolchain install "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
+      - uses: Swatinem/rust-cache@v2
+        with: { shared-key: test-before-1580 }
+      - run: git checkout "$BASE" -- $FIXED_FILES
+      - name: new test on main (expected to fail)
+        run: |
+          set +e
+          cargo test -p relate --test integration -- profile_folded_range_count_records_the_seeks_matched_rows 2>&1 | tail -30
+          rc=${PIPESTATUS[0]}
+          echo "cargo test exit code on main: $rc (non-zero = the test catches the bug)"
+          test "$rc" -ne 0
+  repro:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - run: rustup toolchain install "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
+      - uses: Swatinem/rust-cache@v2
+        with: { shared-key: repro-1580 }
+      - name: Build the fix branch CLI
+        run: cargo build -p relate-cli && cp target/debug/relate /tmp/relate-after
+      - name: Build the CLI with the fold files from upstream main (776df727)
+        run: |
+          git checkout "$BASE" -- $FIXED_FILES
+          cargo build -p relate-cli && cp target/debug/relate /tmp/relate-before
+          git checkout HEAD -- $FIXED_FILES
+      - name: BEFORE (main 776df727)
+        run: |
+          /tmp/relate-before --version
+          bash .hunt/repro-1580.sh /tmp/relate-before
+      - name: AFTER (fix branch)
+        run: |
+          /tmp/relate-after --version
+          bash .hunt/repro-1580.sh /tmp/relate-after
