@@ -1,0 +1,100 @@
+name: ci-python-surrogate-2
+on:
+  workflow_dispatch:
+  push:
+    branches: [ci/python-str-lone-surrogate-2]
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_TERM_COLOR: never
+  RELATE_TELEMETRY: "off"
+  DO_NOT_TRACK: "1"
+  PYO3_USE_ABI3_FORWARD_COMPATIBILITY: "1"
+  BASE: 04ec502b1ad23256c08a8e1aba8985cded4422ab
+  FIXED_FILES: surfaces/relate-python/src/convert.rs
+jobs:
+  fmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal --component rustfmt
+      - run: cargo fmt --all --check
+  clippy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal --component clippy
+      - uses: Swatinem/rust-cache@v2
+        with: { shared-key: clippy-sur }
+      - name: clippy exactly as .sonic/ci.yml lint stage
+        run: |
+          set -ex
+          cargo clippy --workspace --all-targets --exclude relate-python -- -D warnings
+          cargo clippy -p relate-cli --all-targets --no-default-features --features agent -- -D warnings
+          cargo clippy -p relate-cli --all-targets --no-default-features --features minimal -- -D warnings
+          cargo clippy -p relate-cli --all-targets --no-default-features --features serve -- -D warnings
+          cargo clippy -p relate --all-targets --no-default-features -- -D warnings
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
+      - uses: Swatinem/rust-cache@v2
+        with: { shared-key: test-sur }
+      - run: cargo test -p relate-python
+  pytest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
+      - uses: Swatinem/rust-cache@v2
+        with: { shared-key: pytest-sur }
+      - run: |
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install --quiet pytest pyarrow neo4j-viz maturin
+          cd surfaces/relate-python
+          /tmp/venv/bin/pip install . --config-settings="build-args=--profile dev"
+          /tmp/venv/bin/python -m pytest python/tests/ -q
+  test-before:
+    # The new Rust test against upstream's convert.rs: it must FAIL there.
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - run: rustup toolchain install "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
+      - uses: Swatinem/rust-cache@v2
+        with: { shared-key: test-before-sur }
+      - run: git checkout "$BASE" -- $FIXED_FILES
+      - name: new test on main (expected to fail)
+        run: |
+          set +e
+          cargo test -p relate-python -- test_lone_surrogate_str_param 2>&1 | tail -30
+          rc=${PIPESTATUS[0]}
+          echo "cargo test exit code on main: $rc (non-zero = the test catches the bug)"
+          test "$rc" -ne 0
+  repro:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - run: rustup toolchain install "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
+      - uses: Swatinem/rust-cache@v2
+        with: { shared-key: repro-sur }
+      - name: AFTER (fix branch)
+        run: |
+          python3 -m venv /tmp/after && /tmp/after/bin/pip install --quiet maturin
+          cd surfaces/relate-python && /tmp/after/bin/pip install . --config-settings="build-args=--profile dev"
+          cd ../.. && echo "== AFTER" && /tmp/after/bin/python -I .hunt/repro-surrogate.py
+      - name: BEFORE (convert.rs from upstream main 04ec502b)
+        run: |
+          git checkout "$BASE" -- $FIXED_FILES
+          python3 -m venv /tmp/before && /tmp/before/bin/pip install --quiet maturin
+          cd surfaces/relate-python && /tmp/before/bin/pip install . --config-settings="build-args=--profile dev"
+          cd ../.. && echo "== BEFORE" && /tmp/before/bin/python -I .hunt/repro-surrogate.py
