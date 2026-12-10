@@ -1,4 +1,4 @@
-name: ci-python-surrogate-2
+name: ci-pysur2
 on:
   workflow_dispatch:
   push:
