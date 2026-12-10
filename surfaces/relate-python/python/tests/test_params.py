@@ -109,3 +109,20 @@ def test_param_errors_do_not_break_the_connection(db):
     with pytest.raises(relate.ProgrammingError):
         db.execute("RETURN 1", [1, 2])
     assert db.execute("RETURN 1 AS n").fetchone()["n"] == 1
+
+
+def test_lone_surrogate_str_param_raises_unicode_encode_error(db):
+    # os.fsdecode(b"a\xffb") under surrogateescape: a str with no UTF-8 form.
+    bad = "a\udcffb"
+    for params in (
+        {"x": bad},
+        {"x": [bad]},
+        {"x": {"k": bad}},
+        {"x": {bad: 1}},
+        {bad: 1},
+    ):
+        with pytest.raises(UnicodeEncodeError):
+            db.execute("RETURN 1 AS one", params)
+    assert db.execute("RETURN $x AS x", {"x": "a\U0001f600b"}).fetchone()["x"] == (
+        "a\U0001f600b"
+    )
